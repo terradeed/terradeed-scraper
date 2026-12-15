@@ -15,7 +15,7 @@ Pay-per-use web scraping and structured data extraction for AI agents. No API ke
 | `GET /v1/uk/tenders` | $0.02 USDC | UK public tender notices (Find a Tender + Contracts Finder), up to 25 results |
 | `GET /v1/uk/company` | $0.01 USDC | UK company profile from Companies House: status, overdue flags, SIC codes, recent filings |
 | `GET /v1/uk/company/search` | $0.01 USDC | Find UK companies by name on the Companies House register, up to 20 results |
-| `GET /v1/uk/grants` | free | v1 placeholder. Innovate UK text is not republished yet |
+| `GET /v1/uk/grants` | free | UK grant and funding schemes from GOV.UK (OGL v3.0), filter by keyword, region and type |
 
 `/scrape` and `/extract` support static scraping and JS rendering via Playwright for SPAs and dynamic sites.
 
@@ -32,7 +32,19 @@ $0.02 USDC per search, maximum 25 notices. Data is the public Find a Tender and 
 | `limit` | 1 to 25. Default 25. |
 | `cursor` | `next_cursor` from the previous page. Repeat the same `q`, `region`, `updated_from`, and `stage`. |
 
-`GET /v1/uk/grants` is free and does not republish Innovate UK or Chest text in v1.
+### GET /v1/uk/grants
+
+Free. UK grant and funding schemes listed on GOV.UK ("Find business finance and support"), read through the public GOV.UK Search API under the Open Government Licence v3.0. Results are short summaries with a link to the GOV.UK page, cached in process for an hour. If GOV.UK cannot be reached, the last cached result is returned with `stale` set to true.
+
+| Query | Description |
+|-------|-------------|
+| `q` | Keywords, for example `energy efficiency` |
+| `region` | `north-west`, `north-east`, `yorkshire-and-the-humber`, `east-midlands`, `west-midlands`, `eastern`, `london`, `south-east`, `south-west`, `scotland`, `wales`, `northern-ireland` |
+| `type` | `grant` (default), `loan`, `equity`, `finance`, `expertise-and-advice`, `recognition-award`, or `all` |
+| `limit` | 1 to 50. Default 25. |
+| `offset` | 0 to 1000. Default 0. |
+
+Innovate UK competition pages and The Chest are not part of this feed.
 
 ### GET /v1/uk/company
 

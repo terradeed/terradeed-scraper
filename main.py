@@ -1,7 +1,7 @@
 """
 TerraDeed Labs - Web Scraping API
 Dual Authentication: x402 USDC + API Keys
-Version 0.10.0 - UK company lookup and search (Companies House public register)
+Version 0.10.1 - live UK grants from the GOV.UK Search API
 """
 
 import asyncio
@@ -35,7 +35,8 @@ from x402.extensions.bazaar import (
 )
 
 from enrichment import enrich_property
-from uk_tenders import TenderQueryError, TenderService, TenderUpstreamError, grants_stub
+from uk_tenders import TenderQueryError, TenderService, TenderUpstreamError
+from uk_grants import GrantsQueryError, GrantsService, GrantsUpstreamError
 from uk_companies import (
     CompanyNotFound,
     CompanyQueryError,
@@ -55,7 +56,7 @@ TENDER_PRICE = "$0.02"
 TENDER_CREDITS = 2
 COMPANY_PRICE = "$0.01"
 COMPANY_CREDITS = 1
-APP_VERSION = "0.10.0"
+APP_VERSION = "0.10.1"
 API_TITLE = "Terradeed Scrape API"
 USDC_DECIMALS = 6
 NETWORK_CLIENT = "base"
@@ -355,7 +356,7 @@ def api_description() -> str:
         f"GET /v1/uk/company returns a UK company profile with status, overdue flags, "
         f"SIC codes and recent filings from Companies House ({COMPANY_PRICE}). "
         f"GET /v1/uk/company/search finds UK companies by name ({COMPANY_PRICE}). "
-        "GET /v1/uk/grants is free and does not republish competition text. "
+        "GET /v1/uk/grants is free and lists UK government grant and funding schemes from GOV.UK. "
         "A call without payment returns HTTP 402. "
         "Failed calls are not settled and credits are not deducted."
     )
@@ -942,6 +943,7 @@ COMPANY_SEARCH_BAZAAR_EXT = {
 
 tender_service = TenderService()
 company_service = CompanyService()
+grants_service = GrantsService()
 
 # Models
 class ScrapeRequest(BaseModel):
@@ -2145,13 +2147,28 @@ async def uk_company_search(
 @app.get("/v1/uk/grants")
 async def uk_grants(
     q: Optional[str] = None,
-    status: Optional[str] = None,
+    region: Optional[str] = None,
+    type: Optional[str] = None,
     limit: int = 25,
+    offset: int = 0,
 ):
-    """Free v1 placeholder. Innovate UK competition text is not republished."""
-    payload = grants_stub()
-    payload["query"] = {"q": q, "status": status, "limit": limit}
-    return payload
+    """Free. UK grant and funding schemes listed on GOV.UK (Open Government Licence v3.0).
+
+    Query: q (keywords), region (for example north-west, scotland, london),
+    type (grant by default; also loan, equity, finance, expertise-and-advice,
+    recognition-award or all), limit (1 to 50, default 25) and offset.
+    Each result links to its GOV.UK page for eligibility and how to apply.
+    The query is echoed back, including type=all. If GOV.UK cannot be reached,
+    a cached result is returned with stale set to true.
+    """
+    try:
+        return await grants_service.search(
+            q=q, region=region, type=type, limit=limit, offset=offset
+        )
+    except GrantsQueryError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except GrantsUpstreamError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
 
 
 @app.get("/health")
@@ -2182,7 +2199,7 @@ async def root():
             "uk_tenders": {"path": "/v1/uk/tenders", "method": "GET", "price": TENDER_PRICE, "auth": ["x402", "api_key"], "description": "UK public tender notices from Find a Tender and Contracts Finder. OGL v3.0. Up to 25 results."},
             "uk_company": {"path": "/v1/uk/company", "method": "GET", "price": COMPANY_PRICE, "auth": ["x402", "api_key"], "description": "UK company profile from Companies House: status, overdue flags, SIC codes, recent filings. Officer names omitted."},
             "uk_company_search": {"path": "/v1/uk/company/search", "method": "GET", "price": COMPANY_PRICE, "auth": ["x402", "api_key"], "description": "Find UK companies by name on the Companies House register. Up to 20 matches."},
-            "uk_grants": {"path": "/v1/uk/grants", "method": "GET", "price": "free", "auth": [], "description": "v1 placeholder. Innovate UK text is not republished yet."},
+            "uk_grants": {"path": "/v1/uk/grants", "method": "GET", "price": "free", "auth": [], "description": "UK grant and funding schemes from GOV.UK (OGL v3.0). Filter by q, region, type. Up to 50 results."},
             "health": {"path": "/health", "method": "GET"}
         }
     }
@@ -2399,7 +2416,9 @@ Returns `company` (company_number, name, status, status_detail, type, date_of_cr
 
 Find UK companies by name. Query parameters: `q` (string, required, 2 to 160 characters) and `limit` (integer, default 10, max 20). Each result has company_number, name, date_of_creation, date_of_cessation, dissolved, registered_office_address, matched_previous_name, and url. A search with no matches is still a completed search and is charged.
 
-`GET /v1/uk/grants` is free and currently returns no competition text.
+### GET /v1/uk/grants: free
+
+UK grant and funding schemes listed on GOV.UK, under the Open Government Licence v3.0. Query parameters: `q` (keywords), `region` (for example `north-west`, `scotland`, `london`), `type` (`grant` by default; also `loan`, `equity`, `finance`, `expertise-and-advice`, `recognition-award` or `all`), `limit` (1 to 50, default 25) and `offset`. Each result has title, summary, url, types_of_support, regions, industries, business_sizes, listed_by and last_updated. Open the url for eligibility, dates and how to apply. If GOV.UK cannot be reached, a cached result is returned with stale set to true.
 
 ## Payment flow (x402 v2)
 

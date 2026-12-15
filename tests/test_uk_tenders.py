@@ -12,7 +12,6 @@ from uk_tenders import (
     TenderService,
     TenderUpstreamError,
     _matches_region,
-    grants_stub,
     normalise_release,
     redact_text,
 )
@@ -431,16 +430,6 @@ def test_national_notice_matches_every_region_filter():
     assert _matches_region(card["region_hints"], "north-west")
     assert _matches_region(card["region_hints"], "scotland")
     assert _matches_region(card["region_hints"], "england")
-
-
-def test_grants_stub_republishes_nothing():
-    payload = grants_stub()
-    assert payload["available"] is False
-    assert payload["results"] == []
-    assert payload["sources"] == []
-    assert "contact Innovate UK" in payload["note"]
-    assert "The Chest" in payload["note"]
-    assert "BridgeAI" not in json.dumps(payload)
 
 
 @pytest.mark.asyncio
