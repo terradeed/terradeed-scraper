@@ -12,10 +12,8 @@ Uncached calls to each host are spaced apart, and HTTP 429 / 503 / Contracts
 Finder's rate-limit 403 open a cooldown instead of being retried in a loop.
 Personal contact fields are never copied into paid results.
 
-Innovate UK competition pages are not republished: their terms allow OGL reuse
-and also ask publishers to contact Innovate UK first. ``grants_stub`` is the
-free v1 placeholder. The Chest is out of scope until each authority's reuse
-statement is confirmed.
+Innovate UK competition pages and The Chest are not republished here. The free
+``/v1/uk/grants`` feed lives in ``uk_grants.py`` and reads GOV.UK instead.
 """
 
 from __future__ import annotations
@@ -298,35 +296,12 @@ CF_NOTICE_RE = re.compile(
     re.IGNORECASE,
 )
 
-GRANTS_NOTE = (
-    "Innovate UK competition text is not included in v1. The Innovation Funding "
-    "Service terms allow Open Government Licence reuse and also ask publishers to "
-    "contact Innovate UK before reproducing content "
-    "(https://apply-for-innovation-funding.service.gov.uk/info/terms-and-conditions). "
-    "The Chest is deferred until each authority's reuse statement is confirmed. "
-    "This response is free and contains no notice text. Public search: "
-    "https://apply-for-innovation-funding.service.gov.uk/competition/search"
-)
-
-
 class TenderQueryError(ValueError):
     """Caller sent a query the feed will not run."""
 
 
 class TenderUpstreamError(RuntimeError):
     """Both official OCDS sources failed, so there is nothing to sell."""
-
-
-def grants_stub() -> dict[str, Any]:
-    """Free placeholder. Does not fetch or republish grant text."""
-    return {
-        "available": False,
-        "licence": None,
-        "attribution": None,
-        "sources": [],
-        "results": [],
-        "note": GRANTS_NOTE,
-    }
 
 
 _CONTACT_KEYS = {"contactpoint", "email", "telephone", "faxnumber", "phone"}
