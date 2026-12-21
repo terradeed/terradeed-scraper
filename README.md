@@ -15,6 +15,7 @@ Pay-per-use web scraping and structured data extraction for AI agents. No API ke
 | `GET /v1/uk/tenders` | $0.02 USDC | UK public tender notices (Find a Tender + Contracts Finder), up to 25 results |
 | `GET /v1/uk/company` | $0.01 USDC | UK company profile from Companies House: status, overdue flags, SIC codes, recent filings |
 | `GET /v1/uk/company/search` | $0.01 USDC | Find UK companies by name on the Companies House register, up to 20 results |
+| `GET /v1/uk/rns` | $0.02 USDC | UK listed company regulatory announcements from the National Storage Mechanism, up to 25 results |
 | `GET /v1/uk/grants` | free | UK grant and funding schemes from GOV.UK (OGL v3.0), filter by keyword, region and type |
 
 `/scrape` and `/extract` support static scraping and JS rendering via Playwright for SPAs and dynamic sites.
@@ -31,6 +32,18 @@ $0.02 USDC per search, maximum 25 notices. Data is the public Find a Tender and 
 | `stage` | `planning`, `tender`, or `award`. |
 | `limit` | 1 to 25. Default 25. |
 | `cursor` | `next_cursor` from the previous page. Repeat the same `q`, `region`, `updated_from`, and `stage`. |
+
+### GET /v1/uk/rns
+
+$0.02 USDC per search, maximum 25 announcements. Data is read from the public National Storage Mechanism search, which stores regulated filings disseminated by Primary Information Providers including RNS. The JSON body includes `licence`, `attribution`, and `sources`. The archive can lag publication by up to 48 hours. Missing fields are returned as null.
+
+| Query | Description |
+|-------|-------------|
+| `ticker` | London listing symbol, for example `AZN`, `RR.` or `BARC`. |
+| `q` | Words matched against headline and company name. |
+| `category` | `trading_update`, `results`, `director_dealing`, `contract`, `ma` or `other`. |
+| `from_date` / `since` | ISO date, for example `2026-12-01`. |
+| `limit` | 1 to 25. Default 20. |
 
 ### GET /v1/uk/grants
 
@@ -198,10 +211,12 @@ The API automatically falls back to Playwright if static extraction returns empt
 ## Discovery
 
 ```
-GET https://api.terradeed.co.uk/openapi.json        # Canonical discovery document
-GET https://api.terradeed.co.uk/.well-known/x402    # x402 v2 capability manifest
-GET https://api.terradeed.co.uk/health              # Health and capabilities
-GET https://api.terradeed.co.uk/docs                # Interactive API docs
+GET https://api.terradeed.co.uk/openapi.json                    # Canonical discovery document
+GET https://api.terradeed.co.uk/.well-known/x402                # x402 v2 capability manifest
+GET https://api.terradeed.co.uk/.well-known/agent-card.json     # Agent card
+GET https://api.terradeed.co.uk/llms.txt                        # Agent readable catalogue
+GET https://api.terradeed.co.uk/health                          # Health and capabilities
+GET https://api.terradeed.co.uk/docs                            # Interactive API docs
 ```
 
 `/openapi.json` and `/.well-known/x402` list the same paid routes and prices. Listed in the Coinbase CDP x402 Bazaar and on [x402scan](https://www.x402scan.com).
