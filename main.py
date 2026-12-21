@@ -1,7 +1,7 @@
 """
 TerraDeed Labs - Web Scraping API
 Dual Authentication: x402 USDC + API Keys
-Version 0.10.1 - live UK grants from the GOV.UK Search API
+Version 0.11.0 - paid UK regulatory announcements from the National Storage Mechanism
 """
 
 import asyncio
@@ -14,6 +14,7 @@ import hashlib
 import logging
 from datetime import datetime, timezone
 from html.parser import HTMLParser
+from pathlib import Path
 from typing import Any, Optional
 from contextlib import contextmanager
 
@@ -37,6 +38,7 @@ from x402.extensions.bazaar import (
 from enrichment import enrich_property
 from uk_tenders import TenderQueryError, TenderService, TenderUpstreamError
 from uk_grants import GrantsQueryError, GrantsService, GrantsUpstreamError
+from uk_rns import RnsQueryError, RnsService, RnsUpstreamError
 from uk_companies import (
     CompanyNotFound,
     CompanyQueryError,
@@ -54,9 +56,11 @@ PROPERTY_PRICE = "$0.10"
 PROPERTY_CREDITS = 10
 TENDER_PRICE = "$0.02"
 TENDER_CREDITS = 2
+RNS_PRICE = "$0.02"
+RNS_CREDITS = 2
 COMPANY_PRICE = "$0.01"
 COMPANY_CREDITS = 1
-APP_VERSION = "0.10.1"
+APP_VERSION = "0.11.0"
 API_TITLE = "Terradeed Scrape API"
 USDC_DECIMALS = 6
 NETWORK_CLIENT = "base"
@@ -356,6 +360,7 @@ def api_description() -> str:
         f"GET /v1/uk/company returns a UK company profile with status, overdue flags, "
         f"SIC codes and recent filings from Companies House ({COMPANY_PRICE}). "
         f"GET /v1/uk/company/search finds UK companies by name ({COMPANY_PRICE}). "
+        f"GET /v1/uk/rns returns UK listed company regulatory announcements ({RNS_PRICE}). "
         "GET /v1/uk/grants is free and lists UK government grant and funding schemes from GOV.UK. "
         "A call without payment returns HTTP 402. "
         "Failed calls are not settled and credits are not deducted."
@@ -376,6 +381,8 @@ def api_guidance() -> str:
         f"GET /v1/uk/company ({COMPANY_PRICE}) takes number (Companies House company "
         "number, for example 00445790) and optional filings (0 to 25, default 10). "
         f"GET /v1/uk/company/search ({COMPANY_PRICE}) takes q and optional limit (1 to 20). "
+        f"GET /v1/uk/rns ({RNS_PRICE}) takes optional ticker, q, category, from_date or since, "
+        "and limit (1 to 25, default 20). "
         "An API key in Authorization: Bearer is accepted instead of x402. "
         "Payment is taken only when the response is successful and contains usable content."
     )
@@ -941,9 +948,114 @@ COMPANY_SEARCH_BAZAAR_EXT = {
     }
 }
 
+RNS_RESOURCE = {
+    "url": f"{BASE_URL}/v1/uk/rns",
+    "description": "UK listed company regulatory announcements from the National Storage Mechanism, including RNS filings. Filter by ticker, keyword, category and date. Up to 25 announcements per call.",
+    "mimeType": "application/json",
+}
+
+RNS_REQUIREMENTS = {
+    "scheme": "exact",
+    "network": "eip155:8453",
+    "asset": USDC_BASE,
+    "amount": "20000",  # $0.02 in atomic units
+    "payTo": PAY_TO,
+    "maxTimeoutSeconds": 300,
+    "extra": {"name": "USD Coin", "version": "2"},
+}
+
+RNS_BAZAAR_EXT = {
+    "bazaar": {
+        "info": {
+            "input": {
+                "type": "http",
+                "method": "GET",
+                "queryParams": {
+                    "ticker": "AZN",
+                    "q": "results",
+                    "category": "results",
+                    "from_date": "2026-12-01",
+                    "limit": 20,
+                },
+            },
+            "output": {
+                "type": "json",
+                "example": {
+                    "licence": "NSM-Terms-of-Use",
+                    "attribution": "Announcement metadata from the National Storage Mechanism. Documents remain the property of the submitting issuer. This feed is not endorsed by the site operator.",
+                    "sources": [
+                        {
+                            "name": "National Storage Mechanism",
+                            "url": "https://data.fca.org.uk/#/nsm/nationalstoragemechanism",
+                        }
+                    ],
+                    "results": [
+                        {
+                            "id": "e78f2026-4c88-4370-93ff-62d7303ab74a",
+                            "ticker": "AZN",
+                            "company": "ASTRAZENECA PLC",
+                            "headline": "AstraZeneca to acquire Rhythm Pharmaceuticals",
+                            "category": "ma",
+                            "published_at": "2026-12-15T07:00:03Z",
+                            "summary": "AstraZeneca PLC announced an acquisition.",
+                            "url": "https://data.fca.org.uk/artefacts/NSM/RNS/e78f2026-4c88-4370-93ff-62d7303ab74a.html",
+                            "source": "RNS",
+                        }
+                    ],
+                    "auth_method": "x402",
+                },
+            },
+        },
+        "schema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "properties": {
+                "input": {
+                    "type": "object",
+                    "properties": {
+                        "type": {"type": "string", "const": "http"},
+                        "method": {"type": "string", "enum": ["GET", "HEAD", "DELETE"]},
+                        "queryParams": {
+                            "type": "object",
+                            "properties": {
+                                "ticker": {"type": "string"},
+                                "q": {"type": "string"},
+                                "category": {
+                                    "type": "string",
+                                    "enum": [
+                                        "trading_update",
+                                        "results",
+                                        "director_dealing",
+                                        "contract",
+                                        "ma",
+                                        "other",
+                                    ],
+                                },
+                                "from_date": {"type": "string"},
+                                "since": {"type": "string"},
+                                "limit": {"type": "integer", "minimum": 1, "maximum": 25},
+                            },
+                        },
+                    },
+                    "required": ["type", "method"],
+                },
+                "output": {
+                    "type": "object",
+                    "properties": {
+                        "type": {"type": "string"},
+                        "example": {"type": "object"},
+                    },
+                },
+            },
+            "required": ["input"],
+        },
+    }
+}
+
 tender_service = TenderService()
 company_service = CompanyService()
 grants_service = GrantsService()
+rns_service = RnsService()
 
 # Models
 class ScrapeRequest(BaseModel):
@@ -1586,6 +1698,8 @@ def _payment_for(path: str):
         return COMPANY_REQUIREMENTS, COMPANY_RESOURCE, COMPANY_BAZAAR_EXT
     if path == "/v1/uk/company/search":
         return COMPANY_SEARCH_REQUIREMENTS, COMPANY_SEARCH_RESOURCE, COMPANY_SEARCH_BAZAAR_EXT
+    if path == "/v1/uk/rns":
+        return RNS_REQUIREMENTS, RNS_RESOURCE, RNS_BAZAAR_EXT
     return None
 
 
@@ -1596,6 +1710,7 @@ PAID_ROUTES = {
     ("GET", "/v1/uk/tenders"),
     ("GET", "/v1/uk/company"),
     ("GET", "/v1/uk/company/search"),
+    ("GET", "/v1/uk/rns"),
 }
 
 # Returned when a handler produces 2xx without content worth paying for.
@@ -1665,6 +1780,9 @@ def _payload_is_usable(path: str, payload: Any) -> bool:
             and _value_is_usable(company.get("name"))
         )
     if path == "/v1/uk/company/search":
+        licence = payload.get("licence")
+        return isinstance(payload.get("results"), list) and isinstance(licence, str) and bool(licence.strip())
+    if path == "/v1/uk/rns":
         licence = payload.get("licence")
         return isinstance(payload.get("results"), list) and isinstance(licence, str) and bool(licence.strip())
     return False
@@ -2171,6 +2289,66 @@ async def uk_grants(
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 
 
+@app.get("/v1/uk/rns")
+async def uk_rns(
+    request: Request,
+    ticker: Optional[str] = None,
+    q: Optional[str] = None,
+    category: Optional[str] = None,
+    from_date: Optional[str] = None,
+    since: Optional[str] = None,
+    limit: int = 20,
+):
+    """UK listed company regulatory announcements from the National Storage Mechanism.
+
+    $0.02 USDC per search, up to 25 announcements. Covers RNS and other Primary
+    Information Provider filings stored in the archive, including trading updates,
+    results, director dealings, contract wins, mergers and holdings. The archive
+    can lag publication by up to 48 hours. Query: ticker (for example AZN, RR.
+    or BARC), q (headline or company), category (trading_update, results,
+    director_dealing, contract, ma or other), from_date or since (ISO date),
+    and limit (1 to 25, default 20). Missing values are returned as null.
+    """
+    auth_method, api_key = await get_auth_method(request)
+    paid_x402 = getattr(request.state, "x402_payment_valid", False)
+
+    if auth_method == "api_key":
+        key_info = validate_api_key(api_key)
+        if not key_info:
+            raise HTTPException(status_code=401, detail="Invalid API key")
+        if "error" in key_info:
+            raise HTTPException(status_code=401, detail=key_info["error"])
+        if key_info["credits_remaining"] < RNS_CREDITS:
+            raise HTTPException(
+                status_code=402,
+                detail={
+                    "error": "Insufficient credits",
+                    "credits_remaining": key_info["credits_remaining"],
+                    "credits_required": RNS_CREDITS,
+                },
+            )
+        _arm_credit_charge(request, api_key, key_info, RNS_CREDITS)
+    elif not paid_x402:
+        return payment_required_response(RNS_REQUIREMENTS, RNS_RESOURCE, RNS_BAZAAR_EXT)
+
+    try:
+        result = await rns_service.search(
+            ticker=ticker,
+            q=q,
+            category=category,
+            from_date=from_date,
+            since=since,
+            limit=limit,
+        )
+    except RnsQueryError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RnsUpstreamError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    result["auth_method"] = "api_key" if auth_method == "api_key" else "x402"
+    return result
+
+
 @app.get("/health")
 async def health():
     """Health check endpoint"""
@@ -2200,6 +2378,7 @@ async def root():
             "uk_company": {"path": "/v1/uk/company", "method": "GET", "price": COMPANY_PRICE, "auth": ["x402", "api_key"], "description": "UK company profile from Companies House: status, overdue flags, SIC codes, recent filings. Officer names omitted."},
             "uk_company_search": {"path": "/v1/uk/company/search", "method": "GET", "price": COMPANY_PRICE, "auth": ["x402", "api_key"], "description": "Find UK companies by name on the Companies House register. Up to 20 matches."},
             "uk_grants": {"path": "/v1/uk/grants", "method": "GET", "price": "free", "auth": [], "description": "UK grant and funding schemes from GOV.UK (OGL v3.0). Filter by q, region, type. Up to 50 results."},
+            "uk_rns": {"path": "/v1/uk/rns", "method": "GET", "price": RNS_PRICE, "auth": ["x402", "api_key"], "description": "UK listed company regulatory announcements from the National Storage Mechanism. Filter by ticker, keyword, category and date. Up to 25 results."},
             "health": {"path": "/health", "method": "GET"}
         }
     }
@@ -2215,8 +2394,10 @@ LLMS_TXT = """# TerraDeed Scrape API
 > • `/v1/uk/tenders` — UK public tender notices from the Find a Tender and Contracts Finder OCDS APIs. Keyword, region, stage, and updated-from filters. Up to 25 results. Open Government Licence v3.0. Contact names, emails, and phone numbers are omitted. $0.02 USDC.
 > • `/v1/uk/company`: UK company profile from the Companies House public register: status, type, incorporation date, registered office, SIC codes, accounts and confirmation statement due dates with overdue flags, and recent filings. No Companies House API key needed. Officer names omitted. $0.01 USDC.
 > • `/v1/uk/company/search`: Find UK companies by name on the Companies House register. Up to 20 matches. $0.01 USDC.
+> • `/v1/uk/rns`: UK listed company regulatory announcements from the National Storage Mechanism, including RNS filings. Filter by ticker, keyword, category and date. Up to 25 results. $0.02 USDC.
+> • `/v1/uk/grants`: Free UK grant and funding schemes from GOV.UK. Filter by keyword, region and type. Open Government Licence v3.0.
 > 
-> No API keys, no accounts, no subscriptions — payment is per-request via the x402 protocol (HTTP 402) with USDC on Base mainnet. First byte to paid response in one retry cycle.
+> No API keys, no accounts, no subscriptions. Payment is per request via the x402 protocol (HTTP 402) with USDC on Base mainnet. First byte to paid response in one retry cycle.
 
 ## What this API does
 
@@ -2228,6 +2409,8 @@ LLMS_TXT = """# TerraDeed Scrape API
 - You need specific named fields from a page as machine-usable JSON (prices, titles, contact details, specs, team structures) → `POST /extract` ($0.05)
 - You need structured UK commercial property intelligence with government data enrichment (flood risk, listed buildings, EPC) from any listing → `POST /extract/property` ($0.10)
 - You need to check a UK company (KYB, supplier or customer checks, lead enrichment, credit control): status, overdue accounts or confirmation statement, SIC codes, recent filings → `GET /v1/uk/company?number=...` ($0.01). Find the number first with `GET /v1/uk/company/search?q=...` ($0.01)
+- You need UK listed company regulatory announcements (trading updates, results, director dealings, contracts, mergers, holdings) → `GET /v1/uk/rns` ($0.02). Optional filters: ticker, q, category, from_date or since, limit.
+- You need UK government grant and funding schemes → `GET /v1/uk/grants` (free). Optional filters: q, region, type, limit, offset.
 - The page requires JavaScript rendering → add `"js_render": true` to any endpoint. If rendering fails, the API retries once and then falls back to a static fetch. The response sets `js_render_fallback` to true and includes `fallback_reason` instead of returning an empty HTTP 500.
 - You do NOT need this API for: pages you can fetch directly without markup cleanup, or sites that prohibit automated access in their terms
 
@@ -2416,6 +2599,20 @@ Returns `company` (company_number, name, status, status_detail, type, date_of_cr
 
 Find UK companies by name. Query parameters: `q` (string, required, 2 to 160 characters) and `limit` (integer, default 10, max 20). Each result has company_number, name, date_of_creation, date_of_cessation, dissolved, registered_office_address, matched_previous_name, and url. A search with no matches is still a completed search and is charged.
 
+### GET /v1/uk/rns: $0.02 USDC
+
+UK listed company regulatory announcements from the National Storage Mechanism, including RNS filings. One search returns up to 25 announcements. The archive can lag publication by up to 48 hours.
+
+Query parameters:
+
+- `ticker` (string): London listing symbol, for example `AZN`, `RR.` or `BARC`.
+- `q` (string): words matched against headline and company name.
+- `category` (string): `trading_update`, `results`, `director_dealing`, `contract`, `ma` or `other`.
+- `from_date` or `since` (string): ISO date, for example `2026-12-01`.
+- `limit` (integer, default 20, max 25).
+
+Each result has id, ticker, company, headline, category, published_at, summary, url and source. Missing values are null. The response includes `licence`, `attribution` and `sources`.
+
 ### GET /v1/uk/grants: free
 
 UK grant and funding schemes listed on GOV.UK, under the Open Government Licence v3.0. Query parameters: `q` (keywords), `region` (for example `north-west`, `scotland`, `london`), `type` (`grant` by default; also `loan`, `equity`, `finance`, `expertise-and-advice`, `recognition-award` or `all`), `limit` (1 to 50, default 25) and `offset`. Each result has title, summary, url, types_of_support, regions, industries, business_sizes, listed_by and last_updated. Open the url for eligibility, dates and how to apply. If GOV.UK cannot be reached, a cached result is returned with stale set to true.
@@ -2463,6 +2660,17 @@ async def llms_txt():
 async def well_known_llms_txt():
     """LLM-readable API description for agent discovery (well-known path)"""
     return PlainTextResponse(LLMS_TXT, media_type="text/plain")
+
+
+@app.get("/.well-known/agent-card.json")
+async def well_known_agent_card():
+    """Agent card for crawlers. Served from the repo agent-card.json file."""
+    path = Path(__file__).resolve().with_name("agent-card.json")
+    document = json.loads(path.read_text(encoding="utf-8"))
+    return JSONResponse(
+        content=document,
+        headers={"Cache-Control": "public, max-age=300"},
+    )
 
 @app.post("/admin/keys")
 async def create_key(request: CreateKeyRequest, http_request: Request):
@@ -2674,6 +2882,25 @@ def discovery_catalog() -> list[dict]:
                     "licence": {"type": "string"},
                     "attribution": {"type": "string"},
                     "query": {"type": "object"},
+                    "results": {"type": "array", "items": {"type": "object"}},
+                    "auth_method": {"type": "string"},
+                },
+                "required": ["licence", "results"],
+            },
+        },
+        {
+            "method": "GET",
+            "path": "/v1/uk/rns",
+            "price_label": RNS_PRICE,
+            "requirements": RNS_REQUIREMENTS,
+            "summary": "UK listed company regulatory announcements, up to 25 results",
+            "price_note": f"**Price:** {RNS_PRICE} USDC per search (up to 25 results).",
+            "output_schema": {
+                "type": "object",
+                "properties": {
+                    "licence": {"type": "string"},
+                    "attribution": {"type": "string"},
+                    "sources": {"type": "array", "items": {"type": "object"}},
                     "results": {"type": "array", "items": {"type": "object"}},
                     "auth_method": {"type": "string"},
                 },

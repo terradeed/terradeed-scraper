@@ -18,6 +18,7 @@ PAID = [
     ("get", "/v1/uk/tenders", main.TENDER_PRICE, main.TENDER_REQUIREMENTS, "0.020000"),
     ("get", "/v1/uk/company", main.COMPANY_PRICE, main.COMPANY_REQUIREMENTS, "0.010000"),
     ("get", "/v1/uk/company/search", main.COMPANY_PRICE, main.COMPANY_SEARCH_REQUIREMENTS, "0.010000"),
+    ("get", "/v1/uk/rns", main.RNS_PRICE, main.RNS_REQUIREMENTS, "0.020000"),
 ]
 DASHES = ("\u2014", "\u2013")
 
@@ -36,6 +37,7 @@ def test_prices_are_unchanged():
         ("GET", "/v1/uk/tenders"),
         ("GET", "/v1/uk/company"),
         ("GET", "/v1/uk/company/search"),
+        ("GET", "/v1/uk/rns"),
     }
     for _method, _path, label, requirements, decimal in PAID:
         assert label in {"$0.01", "$0.05", "$0.10", "$0.02"}
