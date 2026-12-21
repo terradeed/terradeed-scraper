@@ -1,8 +1,8 @@
 # Terradeed Scrape API
 
-Pay-per-use web scraping and structured data extraction for AI agents. No API keys. No subscriptions. Agents pay and go.
+Pay-per-use web scraping, UK public data, and deterministic trading utilities for AI agents. Pay per call with x402 USDC, or use a monthly API key.
 
-**Base mainnet · x402 · USDC**
+**Base mainnet · x402 · USDC · monthly API keys**
 
 ---
 
@@ -17,6 +17,9 @@ Pay-per-use web scraping and structured data extraction for AI agents. No API ke
 | `GET /v1/uk/company/search` | $0.01 USDC | Find UK companies by name on the Companies House register, up to 20 results |
 | `GET /v1/uk/rns` | $0.02 USDC | UK listed company regulatory announcements from the National Storage Mechanism, up to 25 results |
 | `GET /v1/uk/grants` | free | UK grant and funding schemes from GOV.UK (OGL v3.0), filter by keyword, region and type |
+| `POST /v1/trading/risk-score` | $0.01 USDC | Deterministic options risk math and a PASS or SKIP rules check. Not financial advice or a trade signal |
+| `GET /v1/trading/catalysts` | $0.01 USDC | Upcoming US FOMC and CPI dates, plus recent UK RNS filings when requested |
+| `GET /v1/plans` | free | Monthly API-key plans and pay-per-call x402 prices |
 
 `/scrape` and `/extract` support static scraping and JS rendering via Playwright for SPAs and dynamic sites.
 
@@ -59,6 +62,30 @@ Free. UK grant and funding schemes listed on GOV.UK ("Find business finance and 
 
 Innovate UK competition pages and The Chest are not part of this feed.
 
+### POST /v1/trading/risk-score
+
+$0.01 USDC per call, or one monthly API-key call. Deterministic options risk math only. The response is not financial advice and not a trade signal.
+
+Send a JSON body with `strategy` (`bull_put_spread`, `bear_call_spread`, `cash_secured_put`, `covered_call`, `long_call`, `long_put`, `iron_condor`), `underlying_price`, `strikes`, `credit` or `debit`, `contracts`, `dte`, `iv`, and `account_balance`. Optional fields: `hv_20`, `hv_30`, `risk_caps`, `positions` with `spy_price`, `event` (`earnings`, `cpi`, `fomc`) with `override_reason`, and `historical` (`win_rate`, `avg_win`, `avg_loss`). Payload limit 32768 bytes.
+
+The response includes `verdict`, `score`, `reasons`, `max_profit`, `max_loss`, `breakeven`, `credit_to_width`, `risk_pct_of_account`, `implied_daily_move` (`IV / 16`), and the disclaimer `Deterministic risk math only; not financial advice or a trade signal.` Short-premium setups across earnings, CPI, or FOMC return `SKIP` unless a written `override_reason` is supplied.
+
+### GET /v1/trading/catalysts
+
+$0.01 USDC per call, or one monthly API-key call. Query: `ticker` (optional), `days` (default 14, max 90), `type` (`all`, `macro`, or `uk_rns`). Returns upcoming US FOMC and CPI dates for 2026-2027. When a UK ticker or `type=uk_rns` is requested, recent National Storage Mechanism filings are included from the same archive as `/v1/uk/rns`.
+
+### GET /v1/plans
+
+Free. Lists monthly API-key plans and pay-per-call x402 prices.
+
+| Plan | Price | Monthly calls |
+|------|-------|----------------|
+| Starter | £29 | 5,000 |
+| Quant/Pro | £79 | 25,000 |
+| Scale | £199 | 100,000 |
+
+`POST /v1/keys/checkout` creates a Stripe Checkout session when `STRIPE_SECRET_KEY` and the plan price IDs are set. `POST /v1/keys/webhook` verifies `STRIPE_WEBHOOK_SECRET` and provisions hashed `td_live_` keys. `GET /v1/keys/usage` returns plan, calls used, and remaining quota for a Bearer API key.
+
 ### GET /v1/uk/company
 
 $0.01 USDC per lookup. UK company profile from the Companies House public register, with no Companies House API key or account needed. Built for KYB, supplier and customer checks, lead enrichment, and credit control agents.
@@ -79,6 +106,8 @@ $0.01 USDC per search. `q` (company name, 2 to 160 characters) and `limit` (1 to
 ## Payment
 
 This API uses the [x402 protocol](https://x402.org) for autonomous micropayments. Your client sends a standard HTTP request, receives a `402 Payment Required` response with payment details, pays $0.01 to $0.10 USDC on Base mainnet, and retries. The x402 SDK handles this automatically.
+
+A monthly API key can be sent instead: `Authorization: Bearer td_live_...` or `X-API-Key`. A valid key within quota bypasses the 402 challenge. Requests with no key still receive the standard x402 402 response. Prepaid `td_sk_` credit keys continue to work.
 
 - **Network:** Base mainnet (`eip155:8453`)
 - **Asset:** USDC (`0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913`)

@@ -1,7 +1,7 @@
 """
 TerraDeed Labs - Web Scraping API
 Dual Authentication: x402 USDC + API Keys
-Version 0.11.0 - paid UK regulatory announcements from the National Storage Mechanism
+Version 0.12.0 - trading risk math, catalyst calendar, and monthly Stripe API keys
 """
 
 import asyncio
@@ -45,6 +45,11 @@ from uk_companies import (
     CompanyService,
     CompanyUpstreamError,
 )
+from trading_risk import DISCLAIMER as RISK_DISCLAIMER
+from trading_risk import MAX_PAYLOAD_BYTES, RiskQueryError, score_setup
+from trading_catalysts import CatalystQueryError, build_calendar
+import stripe_billing
+from stripe_billing import BillingError
 
 # Config
 PAY_TO = "0x4E024e356bd01853654b7B5196F2B85F67Cc39EC"
@@ -60,7 +65,11 @@ RNS_PRICE = "$0.02"
 RNS_CREDITS = 2
 COMPANY_PRICE = "$0.01"
 COMPANY_CREDITS = 1
-APP_VERSION = "0.11.0"
+RISK_PRICE = "$0.01"
+RISK_CREDITS = 1
+CATALYST_PRICE = "$0.01"
+CATALYST_CREDITS = 1
+APP_VERSION = "0.12.0"
 API_TITLE = "Terradeed Scrape API"
 USDC_DECIMALS = 6
 NETWORK_CLIENT = "base"
@@ -80,6 +89,7 @@ if len(ADMIN_SECRET) < 32:
 DATABASE_URL = os.environ.get("DATABASE_URL", "sqlite:///./terradeed.db")
 DB_PATH = DATABASE_URL.replace("sqlite:///", "") if DATABASE_URL.startswith("sqlite://") else "./terradeed.db"
 logging.warning("Database path: %s. Data will be lost on every redeploy unless a persistent volume is mounted at this path.", DB_PATH)
+stripe_billing.configure(DB_PATH)
 CDP_API_KEY_ID = os.environ.get("CDP_API_KEY_ID", "")
 CDP_API_KEY_SECRET = os.environ.get("CDP_API_KEY_SECRET", "")
 
@@ -108,6 +118,7 @@ def init_db():
             )
         """)
         conn.commit()
+        stripe_billing.init_tables(conn)
 
 init_db()
 
@@ -119,6 +130,9 @@ def get_key_prefix(key: str) -> str:
     return key[:12] + "..." if len(key) > 12 else key
 
 def validate_api_key(key: str) -> Optional[dict]:
+    monthly = stripe_billing.monthly_key_info(key)
+    if monthly is not None:
+        return monthly
     key_hash = hash_key(key)
     with get_db() as conn:
         cursor = conn.execute(
@@ -137,8 +151,27 @@ def validate_api_key(key: str) -> Optional[dict]:
         return {
             "key_prefix": row["key_prefix"],
             "credits_remaining": row["credits_remaining"],
+            "billing": "credits",
             "valid": True
         }
+
+
+def _raise_key_error(key_info: dict) -> None:
+    status = int(key_info.get("status") or 401)
+    detail: Any = key_info["error"]
+    if status == 429:
+        detail = {
+            "error": key_info["error"],
+            "plan": key_info.get("plan"),
+            "quota": key_info.get("quota"),
+            "calls_used": key_info.get("calls_used"),
+            "remaining": key_info.get("remaining", 0),
+        }
+    raise HTTPException(status_code=status, detail=detail)
+
+
+def _charge_units(key_info: dict, credits: int) -> int:
+    return 1 if key_info.get("billing") == "monthly" else credits
 
 def deduct_credits(key: str, credits: int, endpoint: str) -> bool:
     key_hash = hash_key(key)
@@ -361,8 +394,12 @@ def api_description() -> str:
         f"SIC codes and recent filings from Companies House ({COMPANY_PRICE}). "
         f"GET /v1/uk/company/search finds UK companies by name ({COMPANY_PRICE}). "
         f"GET /v1/uk/rns returns UK listed company regulatory announcements ({RNS_PRICE}). "
+        f"POST /v1/trading/risk-score returns deterministic options risk math ({RISK_PRICE}). "
+        f"GET /v1/trading/catalysts returns the FOMC, CPI and UK RNS calendar ({CATALYST_PRICE}). "
         "GET /v1/uk/grants is free and lists UK government grant and funding schemes from GOV.UK. "
+        "GET /v1/plans lists monthly API-key plans and pay-per-call prices. "
         "A call without payment returns HTTP 402. "
+        "A monthly Bearer API key can be used instead of x402 while quota remains. "
         "Failed calls are not settled and credits are not deducted."
     )
 
@@ -383,7 +420,11 @@ def api_guidance() -> str:
         f"GET /v1/uk/company/search ({COMPANY_PRICE}) takes q and optional limit (1 to 20). "
         f"GET /v1/uk/rns ({RNS_PRICE}) takes optional ticker, q, category, from_date or since, "
         "and limit (1 to 25, default 20). "
-        "An API key in Authorization: Bearer is accepted instead of x402. "
+        f"POST /v1/trading/risk-score ({RISK_PRICE}) takes a JSON options setup and returns "
+        "deterministic max profit, max loss, breakeven and a PASS or SKIP rules check. "
+        f"GET /v1/trading/catalysts ({CATALYST_PRICE}) takes optional ticker, days and type. "
+        "GET /v1/plans lists monthly Stripe API-key plans. "
+        "An API key in Authorization: Bearer or X-API-Key is accepted instead of x402. "
         "Payment is taken only when the response is successful and contains usable content."
     )
 
@@ -962,6 +1003,102 @@ RNS_REQUIREMENTS = {
     "payTo": PAY_TO,
     "maxTimeoutSeconds": 300,
     "extra": {"name": "USD Coin", "version": "2"},
+}
+
+def _usd_requirements(amount: str) -> dict:
+    return {
+        "scheme": "exact",
+        "network": "eip155:8453",
+        "asset": USDC_BASE,
+        "amount": amount,
+        "payTo": PAY_TO,
+        "maxTimeoutSeconds": 300,
+        "extra": {"name": "USD Coin", "version": "2"},
+    }
+
+
+RISK_RESOURCE = {
+    "url": f"{BASE_URL}/v1/trading/risk-score",
+    "description": "Deterministic pre-trade options risk math: max profit, max loss, breakeven, credit to width, account risk percent, implied daily move, optional portfolio stress, and a PASS or SKIP rules check. Not financial advice or a trade signal.",
+    "mimeType": "application/json",
+}
+
+RISK_REQUIREMENTS = _usd_requirements("10000")
+
+RISK_BAZAAR_EXT = {
+    "bazaar": {
+        "info": {
+            "input": {
+                "type": "http",
+                "method": "POST",
+                "bodyType": "json",
+                "body": {
+                    "strategy": "bull_put_spread",
+                    "underlying_price": 100,
+                    "strikes": {"short": 95, "long": 90},
+                    "credit": 1.5,
+                    "contracts": 1,
+                    "dte": 30,
+                    "iv": 0.25,
+                    "account_balance": 50000,
+                },
+            },
+            "output": {
+                "type": "json",
+                "example": {
+                    "verdict": "PASS",
+                    "score": 84,
+                    "max_profit": 150,
+                    "max_loss": 350,
+                    "disclaimer": RISK_DISCLAIMER,
+                },
+            },
+        },
+        "schema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "properties": {
+                "input": {"type": "object"},
+                "output": {"type": "object"},
+            },
+        },
+    }
+}
+
+CATALYST_RESOURCE = {
+    "url": f"{BASE_URL}/v1/trading/catalysts",
+    "description": "Upcoming US FOMC and CPI dates for 2026-2027, plus recent UK National Storage Mechanism filings when a UK ticker or type=uk_rns is requested.",
+    "mimeType": "application/json",
+}
+
+CATALYST_REQUIREMENTS = _usd_requirements("10000")
+
+CATALYST_BAZAAR_EXT = {
+    "bazaar": {
+        "info": {
+            "input": {
+                "type": "http",
+                "method": "GET",
+                "queryParams": {"ticker": "AZN", "days": 14, "type": "all"},
+            },
+            "output": {
+                "type": "json",
+                "example": {
+                    "days": 14,
+                    "events": [{"type": "cpi", "date": "2027-01-13"}],
+                    "disclaimer": RISK_DISCLAIMER,
+                },
+            },
+        },
+        "schema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "properties": {
+                "input": {"type": "object"},
+                "output": {"type": "object"},
+            },
+        },
+    }
 }
 
 RNS_BAZAAR_EXT = {
@@ -1649,7 +1786,12 @@ Content:
 async def get_auth_method(request: Request) -> tuple[str, Optional[str]]:
     auth_header = request.headers.get("authorization", "")
     if auth_header.lower().startswith("bearer "):
-        return ("api_key", auth_header[7:].strip())
+        token = auth_header[7:].strip()
+        if token:
+            return ("api_key", token)
+    header_key = (request.headers.get("x-api-key") or "").strip()
+    if header_key:
+        return ("api_key", header_key)
     if request.headers.get("payment-signature") or request.headers.get("PAYMENT-SIGNATURE"):
         return ("x402", None)
     return ("none", None)
@@ -1700,6 +1842,10 @@ def _payment_for(path: str):
         return COMPANY_SEARCH_REQUIREMENTS, COMPANY_SEARCH_RESOURCE, COMPANY_SEARCH_BAZAAR_EXT
     if path == "/v1/uk/rns":
         return RNS_REQUIREMENTS, RNS_RESOURCE, RNS_BAZAAR_EXT
+    if path == "/v1/trading/risk-score":
+        return RISK_REQUIREMENTS, RISK_RESOURCE, RISK_BAZAAR_EXT
+    if path == "/v1/trading/catalysts":
+        return CATALYST_REQUIREMENTS, CATALYST_RESOURCE, CATALYST_BAZAAR_EXT
     return None
 
 
@@ -1711,6 +1857,8 @@ PAID_ROUTES = {
     ("GET", "/v1/uk/company"),
     ("GET", "/v1/uk/company/search"),
     ("GET", "/v1/uk/rns"),
+    ("POST", "/v1/trading/risk-score"),
+    ("GET", "/v1/trading/catalysts"),
 }
 
 # Returned when a handler produces 2xx without content worth paying for.
@@ -1723,8 +1871,39 @@ EMPTY_EXTRACTION_DETAIL = (
 def _arm_credit_charge(request: Request, api_key: str, key_info: dict, credits: int) -> None:
     """Record an API-key charge. It is applied only after a usable 2xx response."""
     request.state.bill_api_key = api_key
-    request.state.bill_credits = credits
+    request.state.bill_credits = _charge_units(key_info, credits)
     request.state.credits_before = key_info["credits_remaining"]
+    request.state.bill_mode = key_info.get("billing") or "credits"
+    request.state.bill_plan = key_info.get("plan")
+
+
+def _authorize_paid_key(request: Request, api_key: str, credits: int) -> dict:
+    """Validate a prepaid or monthly key and arm the post-success charge."""
+    key_info = validate_api_key(api_key)
+    if not key_info:
+        raise HTTPException(status_code=401, detail="Invalid API key")
+    if "error" in key_info:
+        _raise_key_error(key_info)
+    needed = _charge_units(key_info, credits)
+    if key_info["credits_remaining"] < needed:
+        if key_info.get("billing") == "monthly":
+            raise HTTPException(
+                status_code=429,
+                detail={
+                    "error": "Monthly quota exceeded",
+                    "remaining": key_info["credits_remaining"],
+                },
+            )
+        raise HTTPException(
+            status_code=402,
+            detail={
+                "error": "Insufficient credits",
+                "credits_remaining": key_info["credits_remaining"],
+                "credits_required": credits,
+            },
+        )
+    _arm_credit_charge(request, api_key, key_info, credits)
+    return key_info
 
 
 def _value_is_usable(value: Any) -> bool:
@@ -1785,6 +1964,14 @@ def _payload_is_usable(path: str, payload: Any) -> bool:
     if path == "/v1/uk/rns":
         licence = payload.get("licence")
         return isinstance(payload.get("results"), list) and isinstance(licence, str) and bool(licence.strip())
+    if path == "/v1/trading/risk-score":
+        return (
+            payload.get("verdict") in {"PASS", "SKIP"}
+            and isinstance(payload.get("score"), int)
+            and payload.get("disclaimer") == RISK_DISCLAIMER
+        )
+    if path == "/v1/trading/catalysts":
+        return isinstance(payload.get("events"), list) and isinstance(payload.get("as_of"), str)
     return False
 
 
@@ -1857,7 +2044,23 @@ def _apply_credit_charge(request: Request, payload: dict, status_code: int) -> J
     """Deduct credits after a usable success. A lost race returns 402 and no body."""
     api_key = request.state.bill_api_key
     credits = request.state.bill_credits
-    if not deduct_credits(api_key, credits, request.url.path):
+    monthly = getattr(request.state, "bill_mode", "credits") == "monthly"
+    charged = (
+        stripe_billing.consume_monthly_call(api_key)
+        if monthly
+        else deduct_credits(api_key, credits, request.url.path)
+    )
+    if not charged:
+        if monthly:
+            return JSONResponse(
+                status_code=429,
+                content={
+                    "detail": {
+                        "error": "Monthly quota exceeded",
+                        "remaining": 0,
+                    }
+                },
+            )
         return JSONResponse(
             status_code=402,
             content={
@@ -1870,7 +2073,11 @@ def _apply_credit_charge(request: Request, payload: dict, status_code: int) -> J
         )
     body = dict(payload)
     body["auth_method"] = "api_key"
-    body["credits_remaining"] = request.state.credits_before - credits
+    if monthly:
+        body["plan"] = getattr(request.state, "bill_plan", None)
+        body["quota_remaining"] = request.state.credits_before - 1
+    else:
+        body["credits_remaining"] = request.state.credits_before - credits
     return JSONResponse(status_code=status_code, content=body)
 
 
@@ -1921,6 +2128,18 @@ async def x402_auth_middleware(request: Request, call_next):
     Verified x402 payments are settled, and API-key credits are deducted, only
     after the handler returns a 2xx response with usable content.
     """
+    if request.method == "POST" and request.url.path == "/v1/trading/risk-score":
+        length = request.headers.get("content-length")
+        if length is not None:
+            try:
+                if int(length) > MAX_PAYLOAD_BYTES:
+                    return JSONResponse(
+                        status_code=413,
+                        content={"detail": f"Payload exceeds {MAX_PAYLOAD_BYTES} bytes"},
+                    )
+            except ValueError:
+                return JSONResponse(status_code=400, content={"detail": "Invalid Content-Length"})
+
     if (request.method, request.url.path) in PAID_ROUTES:
         requirements_dict, resource, bazaar_ext = _payment_for(request.url.path)
         auth_method, api_key = await get_auth_method(request)
@@ -1996,15 +2215,7 @@ async def scrape(body: ScrapeRequest, request: Request):
     auth_method, api_key = await get_auth_method(request)
     
     if auth_method == "api_key":
-        key_info = validate_api_key(api_key)
-        if not key_info:
-            raise HTTPException(status_code=401, detail="Invalid API key")
-        if "error" in key_info:
-            raise HTTPException(status_code=401, detail=key_info["error"])
-        if key_info["credits_remaining"] < SCRAPE_CREDITS:
-            raise HTTPException(status_code=402, detail={"error": "Insufficient credits", "credits_remaining": key_info["credits_remaining"], "credits_required": SCRAPE_CREDITS})
-
-        _arm_credit_charge(request, api_key, key_info, SCRAPE_CREDITS)
+        _authorize_paid_key(request, api_key, SCRAPE_CREDITS)
         result = _hide_page_context(await _scrape(body.url, body.js_render))
         result["auth_method"] = "api_key"
         return result
@@ -2029,22 +2240,7 @@ async def extract_property(body: PropertyExtractRequest, request: Request):
     auth_method, api_key = await get_auth_method(request)
 
     if auth_method == "api_key":
-        key_info = validate_api_key(api_key)
-        if not key_info:
-            raise HTTPException(status_code=401, detail="Invalid API key")
-        if "error" in key_info:
-            raise HTTPException(status_code=401, detail=key_info["error"])
-        if key_info["credits_remaining"] < PROPERTY_CREDITS:
-            raise HTTPException(
-                status_code=402,
-                detail={
-                    "error": "Insufficient credits",
-                    "credits_remaining": key_info["credits_remaining"],
-                    "credits_required": PROPERTY_CREDITS,
-                },
-            )
-
-        _arm_credit_charge(request, api_key, key_info, PROPERTY_CREDITS)
+        _authorize_paid_key(request, api_key, PROPERTY_CREDITS)
         scraped = await _scrape(body.url, body.js_render)
         result = await _extract_property(
             scraped["content"],
@@ -2080,15 +2276,7 @@ async def extract(body: ExtractRequest, request: Request):
     auth_method, api_key = await get_auth_method(request)
 
     if auth_method == "api_key":
-        key_info = validate_api_key(api_key)
-        if not key_info:
-            raise HTTPException(status_code=401, detail="Invalid API key")
-        if "error" in key_info:
-            raise HTTPException(status_code=401, detail=key_info["error"])
-        if key_info["credits_remaining"] < EXTRACT_CREDITS:
-            raise HTTPException(status_code=402, detail={"error": "Insufficient credits", "credits_remaining": key_info["credits_remaining"], "credits_required": EXTRACT_CREDITS})
-
-        _arm_credit_charge(request, api_key, key_info, EXTRACT_CREDITS)
+        _authorize_paid_key(request, api_key, EXTRACT_CREDITS)
         scraped = await _scrape(body.url, body.js_render)
         result = await _extract_structured(
             scraped["content"],
@@ -2140,21 +2328,7 @@ async def uk_tenders(
 
     key_info = None
     if auth_method == "api_key":
-        key_info = validate_api_key(api_key)
-        if not key_info:
-            raise HTTPException(status_code=401, detail="Invalid API key")
-        if "error" in key_info:
-            raise HTTPException(status_code=401, detail=key_info["error"])
-        if key_info["credits_remaining"] < TENDER_CREDITS:
-            raise HTTPException(
-                status_code=402,
-                detail={
-                    "error": "Insufficient credits",
-                    "credits_remaining": key_info["credits_remaining"],
-                    "credits_required": TENDER_CREDITS,
-                },
-            )
-        _arm_credit_charge(request, api_key, key_info, TENDER_CREDITS)
+        _authorize_paid_key(request, api_key, TENDER_CREDITS)
     elif not paid_x402:
         return payment_required_response(
             TENDER_REQUIREMENTS, TENDER_RESOURCE, TENDER_BAZAAR_EXT
@@ -2185,21 +2359,7 @@ async def uk_tenders(
 def _company_auth(request: Request, auth_method: str, api_key: Optional[str]):
     """Shared auth for the company routes. Returns a 402 response or None."""
     if auth_method == "api_key":
-        key_info = validate_api_key(api_key)
-        if not key_info:
-            raise HTTPException(status_code=401, detail="Invalid API key")
-        if "error" in key_info:
-            raise HTTPException(status_code=401, detail=key_info["error"])
-        if key_info["credits_remaining"] < COMPANY_CREDITS:
-            raise HTTPException(
-                status_code=402,
-                detail={
-                    "error": "Insufficient credits",
-                    "credits_remaining": key_info["credits_remaining"],
-                    "credits_required": COMPANY_CREDITS,
-                },
-            )
-        _arm_credit_charge(request, api_key, key_info, COMPANY_CREDITS)
+        _authorize_paid_key(request, api_key, COMPANY_CREDITS)
         return None
     if not getattr(request.state, "x402_payment_valid", False):
         requirements, resource, bazaar = _payment_for(request.url.path)
@@ -2313,21 +2473,7 @@ async def uk_rns(
     paid_x402 = getattr(request.state, "x402_payment_valid", False)
 
     if auth_method == "api_key":
-        key_info = validate_api_key(api_key)
-        if not key_info:
-            raise HTTPException(status_code=401, detail="Invalid API key")
-        if "error" in key_info:
-            raise HTTPException(status_code=401, detail=key_info["error"])
-        if key_info["credits_remaining"] < RNS_CREDITS:
-            raise HTTPException(
-                status_code=402,
-                detail={
-                    "error": "Insufficient credits",
-                    "credits_remaining": key_info["credits_remaining"],
-                    "credits_required": RNS_CREDITS,
-                },
-            )
-        _arm_credit_charge(request, api_key, key_info, RNS_CREDITS)
+        _authorize_paid_key(request, api_key, RNS_CREDITS)
     elif not paid_x402:
         return payment_required_response(RNS_REQUIREMENTS, RNS_RESOURCE, RNS_BAZAAR_EXT)
 
@@ -2347,6 +2493,131 @@ async def uk_rns(
 
     result["auth_method"] = "api_key" if auth_method == "api_key" else "x402"
     return result
+
+
+def _billing_error(exc: BillingError):
+    raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+
+@app.post("/v1/trading/risk-score")
+async def trading_risk_score(request: Request):
+    """Deterministic pre-trade options risk math. Not financial advice or a trade signal."""
+    auth_method, api_key = await get_auth_method(request)
+    paid_x402 = getattr(request.state, "x402_payment_valid", False)
+    if auth_method == "api_key":
+        _authorize_paid_key(request, api_key, RISK_CREDITS)
+    elif not paid_x402:
+        return payment_required_response(RISK_REQUIREMENTS, RISK_RESOURCE, RISK_BAZAAR_EXT)
+
+    raw = await request.body()
+    if len(raw) > MAX_PAYLOAD_BYTES:
+        raise HTTPException(status_code=413, detail=f"Payload exceeds {MAX_PAYLOAD_BYTES} bytes")
+    try:
+        payload = json.loads(raw.decode() or "null")
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise HTTPException(status_code=400, detail="JSON object body is required") from exc
+    try:
+        result = score_setup(payload)
+    except RiskQueryError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    result["auth_method"] = "api_key" if auth_method == "api_key" else "x402"
+    return result
+
+
+@app.get("/v1/trading/catalysts")
+async def trading_catalysts(
+    request: Request,
+    ticker: Optional[str] = None,
+    days: int = 14,
+    type: str = "all",
+):
+    """Upcoming US macro dates and, when requested, recent UK RNS filings."""
+    auth_method, api_key = await get_auth_method(request)
+    paid_x402 = getattr(request.state, "x402_payment_valid", False)
+    if auth_method == "api_key":
+        _authorize_paid_key(request, api_key, CATALYST_CREDITS)
+    elif not paid_x402:
+        return payment_required_response(
+            CATALYST_REQUIREMENTS, CATALYST_RESOURCE, CATALYST_BAZAAR_EXT
+        )
+    try:
+        result = await build_calendar(
+            rns_service=rns_service,
+            ticker=ticker,
+            days=days,
+            type=type,
+        )
+    except CatalystQueryError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RnsUpstreamError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    result["auth_method"] = "api_key" if auth_method == "api_key" else "x402"
+    return result
+
+
+@app.get("/v1/plans")
+async def list_plans():
+    """Public monthly API-key plans and pay-per-call x402 prices."""
+    return stripe_billing.plans_document()
+
+
+class CheckoutRequest(BaseModel):
+    plan: str
+    success_url: Optional[str] = None
+    cancel_url: Optional[str] = None
+    customer_email: Optional[str] = None
+
+
+class ClaimRequest(BaseModel):
+    session_id: str
+    claim_token: str
+
+
+@app.post("/v1/keys/checkout")
+async def keys_checkout(body: CheckoutRequest):
+    """Create a Stripe Checkout session for a monthly API-key plan."""
+    try:
+        return stripe_billing.create_checkout_session(
+            plan_id=body.plan,
+            success_url=body.success_url,
+            cancel_url=body.cancel_url,
+            customer_email=body.customer_email,
+        )
+    except BillingError as exc:
+        _billing_error(exc)
+
+
+@app.post("/v1/keys/webhook")
+async def keys_webhook(request: Request):
+    """Verify a Stripe webhook and provision, renew, or revoke monthly API keys."""
+    payload = await request.body()
+    signature = request.headers.get("stripe-signature", "")
+    try:
+        event = stripe_billing.verify_webhook_signature(payload, signature)
+        return stripe_billing.handle_stripe_event(event)
+    except BillingError as exc:
+        _billing_error(exc)
+
+
+@app.post("/v1/keys/claim")
+async def keys_claim(body: ClaimRequest):
+    """Return a newly provisioned monthly API key once, after Checkout payment."""
+    try:
+        return stripe_billing.claim_key(session_id=body.session_id, claim_token=body.claim_token)
+    except BillingError as exc:
+        _billing_error(exc)
+
+
+@app.get("/v1/keys/usage")
+async def keys_usage(request: Request):
+    """Return the current monthly plan, calls used, and remaining quota."""
+    auth_method, api_key = await get_auth_method(request)
+    if auth_method != "api_key" or not api_key:
+        raise HTTPException(status_code=401, detail="API key required")
+    try:
+        return stripe_billing.usage_for_key(api_key)
+    except BillingError as exc:
+        _billing_error(exc)
 
 
 @app.get("/health")
@@ -2379,6 +2650,9 @@ async def root():
             "uk_company_search": {"path": "/v1/uk/company/search", "method": "GET", "price": COMPANY_PRICE, "auth": ["x402", "api_key"], "description": "Find UK companies by name on the Companies House register. Up to 20 matches."},
             "uk_grants": {"path": "/v1/uk/grants", "method": "GET", "price": "free", "auth": [], "description": "UK grant and funding schemes from GOV.UK (OGL v3.0). Filter by q, region, type. Up to 50 results."},
             "uk_rns": {"path": "/v1/uk/rns", "method": "GET", "price": RNS_PRICE, "auth": ["x402", "api_key"], "description": "UK listed company regulatory announcements from the National Storage Mechanism. Filter by ticker, keyword, category and date. Up to 25 results."},
+            "trading_risk_score": {"path": "/v1/trading/risk-score", "method": "POST", "price": RISK_PRICE, "auth": ["x402", "api_key"], "description": "Deterministic options risk math and a PASS or SKIP rules check. Not financial advice or a trade signal."},
+            "trading_catalysts": {"path": "/v1/trading/catalysts", "method": "GET", "price": CATALYST_PRICE, "auth": ["x402", "api_key"], "description": "US FOMC and CPI dates plus recent UK RNS filings when requested."},
+            "plans": {"path": "/v1/plans", "method": "GET", "price": "free", "auth": [], "description": "Monthly API-key plans and pay-per-call x402 prices."},
             "health": {"path": "/health", "method": "GET"}
         }
     }
@@ -2395,9 +2669,12 @@ LLMS_TXT = """# TerraDeed Scrape API
 > • `/v1/uk/company`: UK company profile from the Companies House public register: status, type, incorporation date, registered office, SIC codes, accounts and confirmation statement due dates with overdue flags, and recent filings. No Companies House API key needed. Officer names omitted. $0.01 USDC.
 > • `/v1/uk/company/search`: Find UK companies by name on the Companies House register. Up to 20 matches. $0.01 USDC.
 > • `/v1/uk/rns`: UK listed company regulatory announcements from the National Storage Mechanism, including RNS filings. Filter by ticker, keyword, category and date. Up to 25 results. $0.02 USDC.
+> • `/v1/trading/risk-score`: Deterministic options risk math for a described setup. Returns max profit, max loss, breakeven, credit to width, account risk percent, implied daily move, optional portfolio stress, and a PASS or SKIP rules check. Not financial advice or a trade signal. $0.01 USDC.
+> • `/v1/trading/catalysts`: Upcoming US FOMC and CPI dates for 2026-2027, plus recent UK National Storage Mechanism filings when a UK ticker or type=uk_rns is requested. $0.01 USDC.
 > • `/v1/uk/grants`: Free UK grant and funding schemes from GOV.UK. Filter by keyword, region and type. Open Government Licence v3.0.
+> • `/v1/plans`: Free listing of monthly API-key plans (Starter £29 / 5,000 calls, Quant/Pro £79 / 25,000 calls, Scale £199 / 100,000 calls) and pay-per-call x402 prices.
 > 
-> No API keys, no accounts, no subscriptions. Payment is per request via the x402 protocol (HTTP 402) with USDC on Base mainnet. First byte to paid response in one retry cycle.
+> Pay per request via the x402 protocol (HTTP 402) with USDC on Base mainnet, or send a monthly API key in Authorization: Bearer or X-API-Key. First byte to paid response in one retry cycle.
 
 ## What this API does
 
@@ -2411,6 +2688,9 @@ LLMS_TXT = """# TerraDeed Scrape API
 - You need to check a UK company (KYB, supplier or customer checks, lead enrichment, credit control): status, overdue accounts or confirmation statement, SIC codes, recent filings → `GET /v1/uk/company?number=...` ($0.01). Find the number first with `GET /v1/uk/company/search?q=...` ($0.01)
 - You need UK listed company regulatory announcements (trading updates, results, director dealings, contracts, mergers, holdings) → `GET /v1/uk/rns` ($0.02). Optional filters: ticker, q, category, from_date or since, limit.
 - You need UK government grant and funding schemes → `GET /v1/uk/grants` (free). Optional filters: q, region, type, limit, offset.
+- You need deterministic options risk math for a described setup (max profit, max loss, breakeven, risk percent, event block, optional portfolio stress) → `POST /v1/trading/risk-score` ($0.01). This is not financial advice or a trade signal.
+- You need upcoming FOMC or CPI dates, or recent UK RNS filings for a ticker → `GET /v1/trading/catalysts` ($0.01). Optional filters: ticker, days (1 to 90, default 14), type (`all`, `macro`, `uk_rns`).
+- You want a monthly API key instead of paying per call → `GET /v1/plans`, then `POST /v1/keys/checkout`.
 - The page requires JavaScript rendering → add `"js_render": true` to any endpoint. If rendering fails, the API retries once and then falls back to a static fetch. The response sets `js_render_fallback` to true and includes `fallback_reason` instead of returning an empty HTTP 500.
 - You do NOT need this API for: pages you can fetch directly without markup cleanup, or sites that prohibit automated access in their terms
 
@@ -2612,6 +2892,18 @@ Query parameters:
 - `limit` (integer, default 20, max 25).
 
 Each result has id, ticker, company, headline, category, published_at, summary, url and source. Missing values are null. The response includes `licence`, `attribution` and `sources`.
+
+### POST /v1/trading/risk-score: $0.01 USDC
+
+Deterministic options risk math for one described setup. Strategies: bull_put_spread, bear_call_spread, cash_secured_put, covered_call, long_call, long_put, iron_condor. Required fields include strategy, underlying_price, strikes, credit or debit, dte, iv, and account_balance. Optional fields include hv_20, hv_30, risk_caps, positions with spy_price, event (earnings, cpi, fomc) with override_reason, and historical win_rate, avg_win, avg_loss. The response includes verdict, score, reasons, max_profit, max_loss, breakeven, credit_to_width, risk_pct_of_account, implied_daily_move, and the disclaimer "Deterministic risk math only; not financial advice or a trade signal." Short-premium setups across earnings, CPI, or FOMC return SKIP unless a written override_reason is supplied. Payload limit 32768 bytes.
+
+### GET /v1/trading/catalysts: $0.01 USDC
+
+Upcoming US FOMC and CPI dates for 2026-2027. Query parameters: ticker (optional), days (default 14, max 90), type (`all`, `macro`, or `uk_rns`). When a UK ticker or type=uk_rns is requested, recent National Storage Mechanism filings are included from the same archive as `/v1/uk/rns`.
+
+### GET /v1/plans: free
+
+Monthly API-key plans: Starter £29 for 5,000 calls, Quant/Pro £79 for 25,000 calls, Scale £199 for 100,000 calls. Also lists pay-per-call x402 prices. Checkout is `POST /v1/keys/checkout`. Usage is `GET /v1/keys/usage` with the Bearer API key.
 
 ### GET /v1/uk/grants: free
 
@@ -2907,6 +3199,50 @@ def discovery_catalog() -> list[dict]:
                 "required": ["licence", "results"],
             },
         },
+        {
+            "method": "POST",
+            "path": "/v1/trading/risk-score",
+            "price_label": RISK_PRICE,
+            "requirements": RISK_REQUIREMENTS,
+            "summary": "Deterministic options risk math and a PASS or SKIP rules check",
+            "price_note": f"**Price:** {RISK_PRICE} USDC per call.",
+            "output_schema": {
+                "type": "object",
+                "properties": {
+                    "verdict": {"type": "string"},
+                    "score": {"type": "integer"},
+                    "reasons": {"type": "array", "items": {"type": "string"}},
+                    "max_profit": {"type": ["number", "null"]},
+                    "max_loss": {"type": "number"},
+                    "breakeven": {},
+                    "credit_to_width": {"type": ["number", "null"]},
+                    "risk_pct_of_account": {"type": "number"},
+                    "implied_daily_move": {"type": "number"},
+                    "disclaimer": {"type": "string"},
+                    "auth_method": {"type": "string"},
+                },
+                "required": ["verdict", "score", "reasons", "max_loss", "disclaimer"],
+            },
+        },
+        {
+            "method": "GET",
+            "path": "/v1/trading/catalysts",
+            "price_label": CATALYST_PRICE,
+            "requirements": CATALYST_REQUIREMENTS,
+            "summary": "US FOMC and CPI dates, plus recent UK RNS filings when requested",
+            "price_note": f"**Price:** {CATALYST_PRICE} USDC per call.",
+            "output_schema": {
+                "type": "object",
+                "properties": {
+                    "as_of": {"type": "string"},
+                    "days": {"type": "integer"},
+                    "events": {"type": "array", "items": {"type": "object"}},
+                    "disclaimer": {"type": "string"},
+                    "auth_method": {"type": "string"},
+                },
+                "required": ["as_of", "events"],
+            },
+        },
     ]
 
 
@@ -3002,7 +3338,7 @@ def custom_openapi():
         "type": "http",
         "scheme": "bearer",
         "bearerFormat": "API key",
-        "description": "Terradeed API key. Credits are deducted only after a usable success.",
+        "description": "Terradeed API key. Prepaid credits or a monthly td_live_ key. Charged only after a usable success.",
     }
 
     catalog = {(route["method"], route["path"]): route for route in discovery_catalog()}
@@ -3012,7 +3348,10 @@ def custom_openapi():
                 continue
             route = catalog.get((method.upper(), path))
             if route is None:
-                operation["security"] = []
+                if path == "/v1/keys/usage":
+                    operation["security"] = [{"apiKey": []}]
+                else:
+                    operation["security"] = []
                 continue
             operation["summary"] = route["summary"]
             operation["x-payment-info"] = _payment_info(route["requirements"])
