@@ -1,7 +1,7 @@
 {
   "type": "https://eips.ethereum.org/EIPS/eip-8004#registration-v1",
   "name": "TerraDeed Scrape API",
-  "description": "Pay-per-use web scraping and structured data extraction for AI agents. x402 v2, USDC on Base.",
+  "description": "Pay-per-use web scraping, UK public data, and deterministic trading utilities for AI agents. x402 v2 USDC on Base, or a monthly API key.",
   "image": "https://terradeed.co.uk/logo.jpg",
   "github_url": "https://github.com/terradeed/terradeed-scraper",
   "active": true,
@@ -68,6 +68,30 @@
       "method": "GET",
       "price": "free",
       "currency": "USDC",
+      "network": "base"
+    },
+    {
+      "type": "http",
+      "url": "https://api.terradeed.co.uk/v1/trading/risk-score",
+      "method": "POST",
+      "price": "0.01",
+      "currency": "USDC",
+      "network": "base"
+    },
+    {
+      "type": "http",
+      "url": "https://api.terradeed.co.uk/v1/trading/catalysts",
+      "method": "GET",
+      "price": "0.01",
+      "currency": "USDC",
+      "network": "base"
+    },
+    {
+      "type": "http",
+      "url": "https://api.terradeed.co.uk/v1/plans",
+      "method": "GET",
+      "price": "free",
+      "currency": "GBP",
       "network": "base"
     }
   ],

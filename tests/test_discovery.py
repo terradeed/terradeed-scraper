@@ -19,6 +19,8 @@ PAID = [
     ("get", "/v1/uk/company", main.COMPANY_PRICE, main.COMPANY_REQUIREMENTS, "0.010000"),
     ("get", "/v1/uk/company/search", main.COMPANY_PRICE, main.COMPANY_SEARCH_REQUIREMENTS, "0.010000"),
     ("get", "/v1/uk/rns", main.RNS_PRICE, main.RNS_REQUIREMENTS, "0.020000"),
+    ("post", "/v1/trading/risk-score", main.RISK_PRICE, main.RISK_REQUIREMENTS, "0.010000"),
+    ("get", "/v1/trading/catalysts", main.CATALYST_PRICE, main.CATALYST_REQUIREMENTS, "0.010000"),
 ]
 DASHES = ("\u2014", "\u2013")
 
@@ -38,6 +40,8 @@ def test_prices_are_unchanged():
         ("GET", "/v1/uk/company"),
         ("GET", "/v1/uk/company/search"),
         ("GET", "/v1/uk/rns"),
+        ("POST", "/v1/trading/risk-score"),
+        ("GET", "/v1/trading/catalysts"),
     }
     for _method, _path, label, requirements, decimal in PAID:
         assert label in {"$0.01", "$0.05", "$0.10", "$0.02"}
@@ -92,6 +96,10 @@ def test_non_paid_openapi_routes_are_marked_free():
                 continue
             if (method, path) in paid:
                 assert "x-payment-info" in operation
+                continue
+            if path == "/v1/keys/usage":
+                assert operation["security"] == [{"apiKey": []}]
+                assert "x-payment-info" not in operation
                 continue
             assert operation["security"] == []
             assert "x-payment-info" not in operation
