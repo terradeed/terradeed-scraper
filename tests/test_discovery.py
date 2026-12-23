@@ -13,6 +13,7 @@ import main
 ROOT = Path(__file__).resolve().parents[1]
 PAID = [
     ("post", "/scrape", main.SCRAPE_PRICE, main.SCRAPE_REQUIREMENTS, "0.010000"),
+    ("post", "/v1/scrape", main.SCRAPE_PRICE, main.SCRAPE_REQUIREMENTS, "0.010000"),
     ("post", "/extract", main.EXTRACT_PRICE, main.EXTRACT_REQUIREMENTS, "0.050000"),
     ("post", "/extract/property", main.PROPERTY_PRICE, main.PROPERTY_REQUIREMENTS, "0.100000"),
     ("get", "/v1/uk/tenders", main.TENDER_PRICE, main.TENDER_REQUIREMENTS, "0.020000"),
@@ -34,6 +35,7 @@ def test_prices_are_unchanged():
     assert [(method, path) for method, path in main.PAID_ROUTES] or main.PAID_ROUTES
     assert main.PAID_ROUTES == {
         ("POST", "/scrape"),
+        ("POST", "/v1/scrape"),
         ("POST", "/extract"),
         ("POST", "/extract/property"),
         ("GET", "/v1/uk/tenders"),

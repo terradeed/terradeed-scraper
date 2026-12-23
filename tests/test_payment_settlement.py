@@ -124,7 +124,7 @@ def _request(client, route, headers):
 
 
 def _install_backends(monkeypatch, route, mode):
-    async def scrape_ok(url, js_render=False):
+    async def scrape_ok(url, js_render=False, network=None):
         content = "   " if mode == "empty" and route == "scrape" else SCRAPE_CONTENT
         return {
             "content": content,
@@ -136,7 +136,7 @@ def _install_backends(monkeypatch, route, mode):
             "js_render_fallback": False,
         }
 
-    async def scrape_fail(url, js_render=False):
+    async def scrape_fail(url, js_render=False, network=None):
         raise HTTPException(status_code=504, detail=f"Timeout fetching {url}")
 
     if route == "scrape":
@@ -422,7 +422,7 @@ def test_invalid_payment_does_not_settle_or_run_handler(monkeypatch):
     recorder.install(monkeypatch, valid=False)
     calls = {"n": 0}
 
-    async def scrape(url, js_render=False):
+    async def scrape(url, js_render=False, network=None):
         calls["n"] += 1
         raise AssertionError("handler should not run")
 

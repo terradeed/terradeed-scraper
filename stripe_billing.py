@@ -57,6 +57,7 @@ PLANS = {
 
 PAY_PER_CALL = (
     {"path": "/scrape", "method": "POST", "price_usd": 0.01},
+    {"path": "/v1/scrape", "method": "POST", "price_usd": 0.01},
     {"path": "/extract", "method": "POST", "price_usd": 0.05},
     {"path": "/extract/property", "method": "POST", "price_usd": 0.10},
     {"path": "/v1/uk/tenders", "method": "GET", "price_usd": 0.02},

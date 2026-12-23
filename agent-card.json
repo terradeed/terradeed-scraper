@@ -16,6 +16,14 @@
     },
     {
       "type": "http",
+      "url": "https://api.terradeed.co.uk/v1/scrape",
+      "method": "POST",
+      "price": "0.01",
+      "currency": "USDC",
+      "network": "base"
+    },
+    {
+      "type": "http",
       "url": "https://api.terradeed.co.uk/extract",
       "method": "POST",
       "price": "0.05",

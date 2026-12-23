@@ -80,7 +80,7 @@ def test_revoke_success_with_or_without_dots(caplog):
 def test_revoked_key_gets_401_on_paid_route(monkeypatch):
     called = []
 
-    async def scrape_ok(url, js_render=False):
+    async def scrape_ok(url, js_render=False, network=None):
         called.append(url)
         return {"content": "ok", "url": url, "status": "success", "word_count": 1}
 
