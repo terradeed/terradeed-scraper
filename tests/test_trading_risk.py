@@ -1,4 +1,4 @@
-"""Deterministic options risk math, event blocks, and the paid risk-score route."""
+"""Deterministic position-sizing math, rule checks, and the paid risk-score route."""
 
 import json
 import secrets
@@ -9,230 +9,220 @@ import main
 from tests.test_payment_settlement import Recorder, _insert_key, _x402_headers
 from trading_risk import DISCLAIMER, RiskQueryError, score_setup
 
-BULL_PUT = {
-    "strategy": "bull_put_spread",
-    "underlying_price": 100,
-    "strikes": {"short": 95, "long": 90},
-    "credit": 1.5,
-    "contracts": 1,
-    "dte": 30,
-    "iv": 0.25,
-    "hv_20": 0.22,
-    "hv_30": 0.21,
-    "account_balance": 50000,
-    "risk_caps": {"max_risk_pct": 2.0},
+LONG_TRADE = {
+    "account_equity": 50000,
+    "risk_per_trade_pct": 1.0,
+    "entry_price": 100,
+    "stop_loss_price": 95,
+    "target_price": 110,
+    "side": "long",
 }
 
+SHORT_TRADE = {
+    "account_equity": 50000,
+    "risk_per_trade_pct": 1.0,
+    "entry_price": 100,
+    "stop_loss_price": 105,
+    "target_price": 90,
+    "side": "short",
+}
 
-def test_bull_put_spread_payoff_and_implied_move():
-    result = score_setup(BULL_PUT)
-    assert result["max_profit"] == 150
-    assert result["max_loss"] == 350
-    assert result["breakeven"] == 93.5
-    assert result["credit_to_width"] == 0.3
-    assert result["risk_pct_of_account"] == 0.7
-    assert result["implied_daily_move"] == 0.015625
+# Imported by Stripe monthly-key tests.
+BULL_PUT = LONG_TRADE
+
+
+def _status(result, rule):
+    return next(item["status"] for item in result["rule_checks"] if item["rule"] == rule)
+
+
+def test_long_position_size_rr_and_disclaimer():
+    result = score_setup(LONG_TRADE)
+    assert result["unit_risk"] == 5
+    assert result["dollar_risk_budget"] == 500
+    assert result["suggested_max_units"] == 100
+    assert result["suggested_notional"] == 10000
+    assert result["dollar_risk"] == 500
+    assert result["stop_distance_pct"] == 5
+    assert result["reward_to_risk"] == 2
+    assert result["post_trade_portfolio_heat_pct"] == 1
+    assert result["overall_status"] == "pass"
+    assert 0 <= result["risk_score"] <= 100
     assert result["disclaimer"] == DISCLAIMER
-    assert result["verdict"] == "PASS"
-    assert 0 <= result["score"] <= 100
-    assert result["reasons"]
+    assert "not financial advice" in result["disclaimer"]
+    assert result["risk_score_breakdown"]
+    names = {item["name"] for item in result["risk_score_breakdown"]}
+    assert names == {
+        "risk_per_trade",
+        "stop_distance",
+        "portfolio_heat",
+        "daily_drawdown",
+        "loss_streak",
+        "reward_to_risk",
+        "notional_concentration",
+    }
+    encoded = json.dumps({k: v for k, v in result.items() if k != "disclaimer"}).lower()
+    assert "buy" not in encoded
+    assert "sell" not in encoded
+    assert "verdict" not in result
 
 
-def test_other_strategy_payoffs():
-    bear = score_setup(
-        {
-            **BULL_PUT,
-            "strategy": "bear_call_spread",
-            "strikes": {"short": 105, "long": 110},
-            "credit": 1.2,
-        }
-    )
-    assert bear["max_profit"] == 120
-    assert bear["max_loss"] == 380
-    assert bear["breakeven"] == 106.2
-    assert bear["credit_to_width"] == 0.24
-
-    put = score_setup(
-        {
-            **BULL_PUT,
-            "strategy": "cash_secured_put",
-            "strikes": {"short": 95},
-            "credit": 2.0,
-        }
-    )
-    assert put["max_profit"] == 200
-    assert put["max_loss"] == 9300
-    assert put["breakeven"] == 93
-    assert put["verdict"] == "SKIP"
-
-    covered = score_setup(
-        {
-            **BULL_PUT,
-            "strategy": "covered_call",
-            "strikes": {"call": 105},
-            "credit": 1.5,
-        }
-    )
-    assert covered["max_profit"] == 650
-    assert covered["max_loss"] == 9850
-    assert covered["breakeven"] == 98.5
-
-    long_call = score_setup(
-        {
-            **BULL_PUT,
-            "strategy": "long_call",
-            "strikes": {"call": 105},
-            "credit": None,
-            "debit": 2.0,
-        }
-    )
-    assert long_call["max_profit"] is None
-    assert long_call["max_loss"] == 200
-    assert long_call["breakeven"] == 107
-    assert long_call["credit_to_width"] is None
-
-    long_put = score_setup(
-        {
-            **BULL_PUT,
-            "strategy": "long_put",
-            "strikes": {"put": 95},
-            "debit": 2.0,
-        }
-    )
-    assert long_put["max_profit"] == 9300
-    assert long_put["max_loss"] == 200
-    assert long_put["breakeven"] == 93
-
-    condor = score_setup(
-        {
-            **BULL_PUT,
-            "strategy": "iron_condor",
-            "strikes": {
-                "put_long": 90,
-                "put_short": 95,
-                "call_short": 105,
-                "call_long": 110,
-            },
-            "credit": 2.0,
-        }
-    )
-    assert condor["max_profit"] == 200
-    assert condor["max_loss"] == 300
-    assert condor["breakeven"] == [93.0, 107.0]
-    assert condor["credit_to_width"] == 0.4
+def test_short_position_uses_the_same_distances():
+    result = score_setup(SHORT_TRADE)
+    assert result["unit_risk"] == 5
+    assert result["suggested_max_units"] == 100
+    assert result["reward_to_risk"] == 2
+    assert result["overall_status"] == "pass"
 
 
-def test_event_block_and_written_override():
-    blocked = score_setup({**BULL_PUT, "event": "earnings"})
-    assert blocked["verdict"] == "SKIP"
-    assert blocked["event_risk"]["blocked"] is True
-    assert any("override_reason" in reason for reason in blocked["reasons"])
-
-    allowed = score_setup(
-        {
-            **BULL_PUT,
-            "event": {"type": "fomc", "override_reason": "defined risk already capped"},
-        }
-    )
-    assert allowed["event_risk"]["blocked"] is False
-    assert allowed["event_risk"]["override_reason"] == "defined risk already capped"
-
-    long_call = score_setup(
-        {
-            **BULL_PUT,
-            "strategy": "long_call",
-            "strikes": {"call": 105},
-            "debit": 2.0,
-            "event": "cpi",
-        }
-    )
-    assert long_call["event_risk"]["blocked"] is False
-    assert long_call["event_risk"]["short_premium"] is False
+def test_default_risk_percent_is_one():
+    payload = dict(LONG_TRADE)
+    payload.pop("risk_per_trade_pct")
+    result = score_setup(payload)
+    assert result["risk_per_trade_pct"] == 1.0
+    assert result["dollar_risk_budget"] == 500
 
 
-def test_historical_kelly_and_expected_value():
-    result = score_setup(
-        {
-            **BULL_PUT,
-            "historical": {"win_rate": 0.8, "avg_win": 100, "avg_loss": 100},
-        }
-    )
-    assert result["break_even_win_rate"] == 0.5
-    assert result["expected_value"] == 60
-    assert result["quarter_kelly_cap_pct"] == 15
-
-    losing = score_setup(
-        {
-            **BULL_PUT,
-            "historical": {"win_rate": 40, "avg_win": 100, "avg_loss": 200},
-        }
-    )
-    assert losing["expected_value"] < 0
-    assert losing["verdict"] == "SKIP"
-
-
-def test_portfolio_stress_guard():
-    calm = score_setup(
-        {
-            **BULL_PUT,
-            "spy_price": 500,
-            "beta": 1.0,
-            "positions": [
-                {
-                    "symbol": "SPY",
-                    "quantity": 10,
-                    "multiplier": 1,
-                    "delta": 1,
-                    "gamma": 0,
-                    "vega": 0,
-                    "theta": 0,
-                    "beta": 1,
-                    "price": 500,
-                }
-            ],
-        }
-    )
-    assert calm["portfolio"]["includes_proposed_trade"] is True
-    assert "spy_minus_5_iv_plus_5" in calm["portfolio"]["stress"]
-    assert calm["portfolio"]["stress"]["spy_minus_5_iv_plus_5"]["label"] == "SPY -5% / IV +5"
-    # 10 SPY shares, -5% = -250, plus the proposed spread.
-    assert calm["portfolio"]["stress"]["spy_minus_5_iv_plus_5"]["pnl"] < 0
-
-    stressed = score_setup(
-        {
-            **BULL_PUT,
-            "account_balance": 10000,
-            "spy_price": 500,
-            "risk_caps": {"max_risk_pct": 5, "max_stress_loss_pct": 1},
-            "positions": [
-                {
-                    "symbol": "SPY",
-                    "quantity": 20,
-                    "multiplier": 1,
-                    "delta": 1,
-                    "vega": 0,
-                    "theta": 0,
-                    "beta": 1,
-                    "price": 500,
-                }
-            ],
-        }
-    )
-    assert stressed["verdict"] == "SKIP"
-    assert any("stress" in reason for reason in stressed["reasons"])
-
-
-def test_invalid_payloads_raise():
+def test_zero_stop_distance_and_side_validation():
     try:
-        score_setup({"strategy": "straddle"})
+        score_setup({**LONG_TRADE, "stop_loss_price": 100})
+        assert False, "expected RiskQueryError"
+    except RiskQueryError as exc:
+        assert "stop distance is 0" in str(exc)
+    try:
+        score_setup({**LONG_TRADE, "stop_loss_price": 105})
+        assert False, "expected RiskQueryError"
+    except RiskQueryError as exc:
+        assert "below entry_price" in str(exc)
+    try:
+        score_setup({**SHORT_TRADE, "stop_loss_price": 95})
+        assert False, "expected RiskQueryError"
+    except RiskQueryError as exc:
+        assert "above entry_price" in str(exc)
+    try:
+        score_setup({**LONG_TRADE, "target_price": 90})
+        assert False, "expected RiskQueryError"
+    except RiskQueryError as exc:
+        assert "above entry_price" in str(exc)
+    try:
+        score_setup({**SHORT_TRADE, "target_price": 110})
+        assert False, "expected RiskQueryError"
+    except RiskQueryError as exc:
+        assert "below entry_price" in str(exc)
+
+
+def test_risk_percent_bounds():
+    try:
+        score_setup({**LONG_TRADE, "risk_per_trade_pct": 0.04})
         assert False, "expected RiskQueryError"
     except RiskQueryError:
         pass
     try:
-        score_setup({**BULL_PUT, "strikes": {"short": 90, "long": 95}})
+        score_setup({**LONG_TRADE, "risk_per_trade_pct": 10.01})
         assert False, "expected RiskQueryError"
-    except RiskQueryError as exc:
-        assert "long put strike" in str(exc)
+    except RiskQueryError:
+        pass
+    elevated = score_setup({**LONG_TRADE, "risk_per_trade_pct": 2.5})
+    assert _status(elevated, "risk_per_trade_pct") == "caution"
+    assert elevated["overall_status"] == "caution"
+
+
+def test_rule_pass_caution_and_block_triggers():
+    blocked_daily = score_setup({**LONG_TRADE, "recent_daily_drawdown_pct": 3.0})
+    assert _status(blocked_daily, "max_daily_loss_pct") == "fail"
+    assert blocked_daily["overall_status"] == "block"
+    assert "3.0" in next(
+        item["reason"] for item in blocked_daily["rule_checks"] if item["rule"] == "max_daily_loss_pct"
+    )
+
+    caution_daily = score_setup({**LONG_TRADE, "recent_daily_drawdown_pct": 2.4})
+    assert _status(caution_daily, "max_daily_loss_pct") == "caution"
+    assert caution_daily["overall_status"] == "caution"
+
+    blocked_heat = score_setup({**LONG_TRADE, "current_portfolio_heat_pct": 5.5})
+    assert blocked_heat["post_trade_portfolio_heat_pct"] == 6.5
+    assert _status(blocked_heat, "max_heat_pct") == "fail"
+    assert blocked_heat["overall_status"] == "block"
+
+    caution_heat = score_setup({**LONG_TRADE, "current_portfolio_heat_pct": 4.0})
+    assert caution_heat["post_trade_portfolio_heat_pct"] == 5.0
+    assert _status(caution_heat, "max_heat_pct") == "caution"
+
+    blocked_rr = score_setup({**LONG_TRADE, "target_price": 106})
+    assert blocked_rr["reward_to_risk"] == 1.2
+    assert _status(blocked_rr, "min_rr_ratio") == "fail"
+    assert blocked_rr["overall_status"] == "block"
+
+    blocked_streak = score_setup({**LONG_TRADE, "consecutive_losses": 3})
+    assert _status(blocked_streak, "max_consecutive_losses_before_cooldown") == "fail"
+    assert blocked_streak["overall_status"] == "block"
+
+    caution_streak = score_setup({**LONG_TRADE, "consecutive_losses": 2})
+    assert _status(caution_streak, "max_consecutive_losses_before_cooldown") == "caution"
+
+
+def test_open_positions_compute_heat_and_custom_limits():
+    result = score_setup(
+        {
+            **LONG_TRADE,
+            "open_positions": [
+                {
+                    "symbol": "MSFT",
+                    "side": "long",
+                    "quantity": 50,
+                    "entry_price": 400,
+                    "stop_loss_price": 390,
+                }
+            ],
+            "rule_limits": {"max_heat_pct": 3.0, "min_rr_ratio": 1.5},
+        }
+    )
+    # Open risk is 50 * 10 = 500, which is 1% of 50,000. Proposed trade adds 1%.
+    assert result["current_portfolio_heat_pct"] == 1
+    assert result["post_trade_portfolio_heat_pct"] == 2
+    assert result["portfolio_heat_source"] == "open_positions"
+    assert result["overall_status"] == "pass"
+
+    tight = score_setup(
+        {
+            **LONG_TRADE,
+            "open_positions": [{"risk_dollars": 1200}],
+            "rule_limits": {"max_heat_pct": 3.0},
+        }
+    )
+    assert tight["current_portfolio_heat_pct"] == 2.4
+    assert tight["post_trade_portfolio_heat_pct"] == 3.4
+    assert tight["overall_status"] == "block"
+
+
+def test_cash_cap_and_zero_size_block():
+    tiny = score_setup(
+        {
+            "account_equity": 100,
+            "risk_per_trade_pct": 0.05,
+            "entry_price": 50,
+            "stop_loss_price": 40,
+            "side": "long",
+        }
+    )
+    # Budget is 0.05, unit risk is 10, so floor size is 0.
+    assert tiny["suggested_max_units"] == 0
+    assert tiny["overall_status"] == "block"
+    assert _status(tiny, "position_size") == "fail"
+
+
+def test_higher_risk_inputs_raise_the_score():
+    calm = score_setup(LONG_TRADE)
+    hotter = score_setup(
+        {
+            **LONG_TRADE,
+            "risk_per_trade_pct": 5.0,
+            "recent_daily_drawdown_pct": 2.9,
+            "consecutive_losses": 2,
+            "current_portfolio_heat_pct": 4.0,
+        }
+    )
+    assert hotter["risk_score"] > calm["risk_score"]
+    assert hotter["risk_score"] <= 100
 
 
 def test_risk_score_route_x402_and_api_key(monkeypatch):
@@ -240,14 +230,14 @@ def test_risk_score_route_x402_and_api_key(monkeypatch):
     recorder.install(monkeypatch)
     client = TestClient(main.app)
 
-    unpaid = client.post("/v1/trading/risk-score", json=BULL_PUT)
+    unpaid = client.post("/v1/trading/risk-score", json=LONG_TRADE)
     assert unpaid.status_code == 402
     assert unpaid.json()["error"] == "Payment required"
 
-    paid = client.post("/v1/trading/risk-score", json=BULL_PUT, headers=_x402_headers())
+    paid = client.post("/v1/trading/risk-score", json=LONG_TRADE, headers=_x402_headers())
     assert paid.status_code == 200, paid.text
     body = paid.json()
-    assert body["verdict"] == "PASS"
+    assert body["overall_status"] == "pass"
     assert body["disclaimer"] == DISCLAIMER
     assert body["auth_method"] == "x402"
     assert len(recorder.settled) == 1
@@ -255,7 +245,7 @@ def test_risk_score_route_x402_and_api_key(monkeypatch):
     key = _insert_key(credits=5)
     keyed = client.post(
         "/v1/trading/risk-score",
-        json=BULL_PUT,
+        json=LONG_TRADE,
         headers={"Authorization": f"Bearer {key}"},
     )
     assert keyed.status_code == 200, keyed.text
@@ -269,13 +259,13 @@ def test_risk_score_rejects_bad_input_and_oversize(monkeypatch):
     client = TestClient(main.app)
     bad = client.post(
         "/v1/trading/risk-score",
-        json={"strategy": "bull_put_spread"},
+        json={"side": "long"},
         headers=_x402_headers(),
     )
     assert bad.status_code == 400
     assert recorder.settled == []
 
-    huge = {"strategy": "bull_put_spread", "pad": "x" * (main.MAX_PAYLOAD_BYTES + 10)}
+    huge = {"side": "long", "pad": "x" * (main.MAX_PAYLOAD_BYTES + 10)}
     oversized = client.post(
         "/v1/trading/risk-score",
         content=json.dumps(huge),
@@ -308,7 +298,7 @@ def test_monthly_key_bypasses_x402_on_risk_score():
     client = TestClient(main.app)
     first = client.post(
         "/v1/trading/risk-score",
-        json=BULL_PUT,
+        json=LONG_TRADE,
         headers={"X-API-Key": raw},
     )
     assert first.status_code == 200, first.text

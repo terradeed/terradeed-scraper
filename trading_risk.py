@@ -1,44 +1,34 @@
-"""Deterministic pre-trade options risk math.
+"""Deterministic trade-rule and position-sizing math.
 
-This module prices a described options setup with closed-form arithmetic and
-Black-Scholes Greeks. It does not fetch market data, recommend trades, or
-place orders. The verdict is a rules check against the supplied risk caps.
+This module sizes a described cash trade from account equity, a user risk
+percent, entry, and stop. It applies user-defined numeric limits and returns
+pass, caution, or block checks. It does not fetch prices, emit buy or sell
+signals, predict markets, or place orders.
 """
 
 from __future__ import annotations
 
 import math
-from typing import Any, Optional
+from typing import Any
 
-DISCLAIMER = "Deterministic risk math only; not financial advice or a trade signal."
-
-STRATEGIES = (
-    "bull_put_spread",
-    "bear_call_spread",
-    "cash_secured_put",
-    "covered_call",
-    "long_call",
-    "long_put",
-    "iron_condor",
+DISCLAIMER = (
+    "Deterministic software and user-defined rules math only. "
+    "This response is not financial advice, not a buy or sell signal, "
+    "not a price prediction, and not an instruction to execute a trade."
 )
-SHORT_PREMIUM = {
-    "bull_put_spread",
-    "bear_call_spread",
-    "cash_secured_put",
-    "covered_call",
-    "iron_condor",
-}
-EVENT_TYPES = ("earnings", "cpi", "fomc")
-CONTRACT_MULTIPLIER = 100
-DEFAULT_RATE = 0.05
-DEFAULT_MAX_RISK_PCT = 2.0
-PASS_SCORE = 60
-MAX_POSITIONS = 20
-MAX_OVERRIDE_LENGTH = 280
-MIN_OVERRIDE_LENGTH = 8
-MAX_CONTRACTS = 500
-MAX_DTE = 730
+
 MAX_PAYLOAD_BYTES = 32_768
+DEFAULT_RISK_PCT = 1.0
+MIN_RISK_PCT = 0.05
+MAX_RISK_PCT = 10.0
+DEFAULT_MAX_DAILY_LOSS_PCT = 3.0
+DEFAULT_MAX_HEAT_PCT = 6.0
+DEFAULT_MIN_RR_RATIO = 1.5
+DEFAULT_MAX_CONSECUTIVE_LOSSES = 3
+MAX_OPEN_POSITIONS = 50
+SIDES = ("long", "short")
+CAUTION_FRACTION = 0.75
+ELEVATED_RISK_PCT = 2.0
 
 
 class RiskQueryError(ValueError):
@@ -68,678 +58,717 @@ def _non_negative(value: Any, name: str) -> float:
     return number
 
 
-def _vol(value: Any, name: str) -> float:
-    """Accept a decimal (0.25) or a percent (25). Result is a decimal."""
-    number = _positive(value, name)
-    if number > 1:
-        if number > 500:
-            raise RiskQueryError(f"{name} is outside the accepted range")
-        number = number / 100.0
-    if number > 5:
-        raise RiskQueryError(f"{name} is outside the accepted range")
-    return number
-
-
-def _win_rate(value: Any) -> float:
-    number = _finite(value, "win_rate")
-    if number > 1:
-        if number > 100:
-            raise RiskQueryError("win_rate must be between 0 and 1, or 0 and 100")
-        number = number / 100.0
-    if number < 0 or number > 1:
-        raise RiskQueryError("win_rate must be between 0 and 1, or 0 and 100")
-    return number
-
-
-def _int_in_range(value: Any, name: str, low: int, high: int) -> int:
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise RiskQueryError(f"{name} must be an integer")
-    if value < low or value > high:
-        raise RiskQueryError(f"{name} must be an integer from {low} to {high}")
-    return value
-
-
-def _norm_cdf(x: float) -> float:
-    return 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
-
-
-def _norm_pdf(x: float) -> float:
-    return math.exp(-0.5 * x * x) / math.sqrt(2.0 * math.pi)
-
-
-def black_scholes_greeks(
-    *,
-    spot: float,
-    strike: float,
-    time_years: float,
-    volatility: float,
-    rate: float,
-    option_type: str,
-) -> dict[str, float]:
-    """Per-share Black-Scholes delta, gamma, vega (per 1 vol point), and theta (per day)."""
-    if time_years <= 0 or volatility <= 0 or spot <= 0 or strike <= 0:
-        intrinsic_delta = 0.0
-        if option_type == "call":
-            intrinsic_delta = 1.0 if spot > strike else 0.0
-        else:
-            intrinsic_delta = -1.0 if spot < strike else 0.0
-        return {"delta": intrinsic_delta, "gamma": 0.0, "vega": 0.0, "theta": 0.0}
-
-    sqrt_t = math.sqrt(time_years)
-    d1 = (math.log(spot / strike) + (rate + 0.5 * volatility * volatility) * time_years) / (
-        volatility * sqrt_t
-    )
-    d2 = d1 - volatility * sqrt_t
-    pdf = _norm_pdf(d1)
-    gamma = pdf / (spot * volatility * sqrt_t)
-    vega = spot * pdf * sqrt_t / 100.0
-    discount = math.exp(-rate * time_years)
-    if option_type == "call":
-        delta = _norm_cdf(d1)
-        theta = (
-            -(spot * pdf * volatility) / (2.0 * sqrt_t) - rate * strike * discount * _norm_cdf(d2)
-        ) / 365.0
-    else:
-        delta = _norm_cdf(d1) - 1.0
-        theta = (
-            -(spot * pdf * volatility) / (2.0 * sqrt_t) + rate * strike * discount * _norm_cdf(-d2)
-        ) / 365.0
-    return {"delta": delta, "gamma": gamma, "vega": vega, "theta": theta}
-
-
 def _require_mapping(value: Any, name: str) -> dict:
     if not isinstance(value, dict):
         raise RiskQueryError(f"{name} must be an object")
     return value
 
 
-def _strike(strikes: dict, *names: str) -> float:
+def _first(payload: dict, *names: str) -> Any:
     for name in names:
-        if name in strikes and strikes[name] is not None:
-            return _positive(strikes[name], f"strikes.{name}")
-    raise RiskQueryError("strikes." + " or strikes.".join(names) + " is required")
+        if name in payload and payload[name] is not None:
+            return payload[name]
+    return None
 
 
-def _parse_strikes(strategy: str, raw: Any, underlying: float) -> dict[str, float]:
-    if strategy == "covered_call" and raw is None:
-        raise RiskQueryError("strikes.call or strikes.short is required")
-    strikes = _require_mapping(raw, "strikes")
-    if strategy == "bull_put_spread":
-        short = _strike(strikes, "short", "short_put", "put_short")
-        long = _strike(strikes, "long", "long_put", "put_long")
-        if not long < short:
-            raise RiskQueryError("bull_put_spread requires long put strike below short put strike")
-        return {"short": short, "long": long, "width": short - long}
-    if strategy == "bear_call_spread":
-        short = _strike(strikes, "short", "short_call", "call_short")
-        long = _strike(strikes, "long", "long_call", "call_long")
-        if not short < long:
-            raise RiskQueryError("bear_call_spread requires short call strike below long call strike")
-        return {"short": short, "long": long, "width": long - short}
-    if strategy == "cash_secured_put":
-        short = _strike(strikes, "short", "put", "strike")
-        return {"short": short, "width": short}
-    if strategy == "covered_call":
-        short = _strike(strikes, "short", "call", "strike")
-        return {"short": short, "width": underlying}
-    if strategy == "long_call":
-        long = _strike(strikes, "long", "call", "strike")
-        return {"long": long, "width": long}
-    if strategy == "long_put":
-        long = _strike(strikes, "long", "put", "strike")
-        return {"long": long, "width": long}
-    put_long = _strike(strikes, "put_long", "long_put")
-    put_short = _strike(strikes, "put_short", "short_put")
-    call_short = _strike(strikes, "call_short", "short_call")
-    call_long = _strike(strikes, "call_long", "long_call")
-    if not put_long < put_short < call_short < call_long:
+def _round(value: float, digits: int = 6) -> float:
+    return round(value, digits)
+
+
+def _parse_side(value: Any) -> str:
+    if not isinstance(value, str) or value.strip().lower() not in SIDES:
+        raise RiskQueryError("side must be long or short")
+    return value.strip().lower()
+
+
+def _parse_risk_pct(value: Any) -> float:
+    if value is None:
+        return DEFAULT_RISK_PCT
+    number = _finite(value, "risk_per_trade_pct")
+    if number < MIN_RISK_PCT or number > MAX_RISK_PCT:
         raise RiskQueryError(
-            "iron_condor strikes must satisfy put_long < put_short < call_short < call_long"
+            f"risk_per_trade_pct must be between {MIN_RISK_PCT} and {MAX_RISK_PCT}"
         )
+    return number
+
+
+def _parse_optional_pct(value: Any, name: str, *, maximum: float = 100.0) -> float | None:
+    if value is None:
+        return None
+    number = _non_negative(value, name)
+    if number > maximum:
+        raise RiskQueryError(f"{name} must be at most {maximum}")
+    return number
+
+
+def _parse_consecutive_losses(value: Any) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise RiskQueryError("consecutive_losses must be an integer")
+    if value < 0 or value > 1000:
+        raise RiskQueryError("consecutive_losses must be an integer from 0 to 1000")
+    return value
+
+
+def _parse_rule_limits(payload: dict) -> dict[str, float | int]:
+    raw = payload.get("rule_limits")
+    limits: dict[str, Any] = {}
+    if raw is not None:
+        limits = _require_mapping(raw, "rule_limits")
+    max_daily = _first(limits, "max_daily_loss_pct")
+    if max_daily is None:
+        max_daily = _first(payload, "max_daily_loss_pct")
+    max_heat = _first(limits, "max_heat_pct")
+    if max_heat is None:
+        max_heat = _first(payload, "max_heat_pct")
+    min_rr = _first(limits, "min_rr_ratio")
+    if min_rr is None:
+        min_rr = _first(payload, "min_rr_ratio")
+    max_losses = _first(limits, "max_consecutive_losses_before_cooldown")
+    if max_losses is None:
+        max_losses = _first(payload, "max_consecutive_losses_before_cooldown")
+
+    daily = (
+        DEFAULT_MAX_DAILY_LOSS_PCT
+        if max_daily is None
+        else _positive(max_daily, "max_daily_loss_pct")
+    )
+    if daily > 100:
+        raise RiskQueryError("max_daily_loss_pct must be at most 100")
+    heat = DEFAULT_MAX_HEAT_PCT if max_heat is None else _positive(max_heat, "max_heat_pct")
+    if heat > 100:
+        raise RiskQueryError("max_heat_pct must be at most 100")
+    rr = DEFAULT_MIN_RR_RATIO if min_rr is None else _positive(min_rr, "min_rr_ratio")
+    if rr > 100:
+        raise RiskQueryError("min_rr_ratio must be at most 100")
+    if max_losses is None:
+        losses = DEFAULT_MAX_CONSECUTIVE_LOSSES
+    else:
+        if isinstance(max_losses, bool) or not isinstance(max_losses, int):
+            raise RiskQueryError("max_consecutive_losses_before_cooldown must be an integer")
+        if max_losses < 1 or max_losses > 100:
+            raise RiskQueryError(
+                "max_consecutive_losses_before_cooldown must be an integer from 1 to 100"
+            )
+        losses = max_losses
     return {
-        "put_long": put_long,
-        "put_short": put_short,
-        "call_short": call_short,
-        "call_long": call_long,
-        "put_width": put_short - put_long,
-        "call_width": call_long - call_short,
-        "width": max(put_short - put_long, call_long - call_short),
+        "max_daily_loss_pct": daily,
+        "max_heat_pct": heat,
+        "min_rr_ratio": rr,
+        "max_consecutive_losses_before_cooldown": losses,
     }
 
 
-def _premium(strategy: str, payload: dict) -> tuple[float, str]:
-    credit_raw = payload.get("credit")
-    debit_raw = payload.get("debit")
-    if strategy in SHORT_PREMIUM:
-        if credit_raw is None:
-            raise RiskQueryError("credit is required for short-premium strategies")
-        credit = _positive(credit_raw, "credit")
-        return credit, "credit"
-    if debit_raw is None:
-        raise RiskQueryError("debit is required for long-premium strategies")
-    debit = _positive(debit_raw, "debit")
-    return debit, "debit"
-
-
-def _payoff(strategy: str, strikes: dict, premium: float, contracts: int, underlying: float) -> dict:
-    shares = CONTRACT_MULTIPLIER * contracts
-    width = strikes["width"]
-    if strategy in {"bull_put_spread", "bear_call_spread", "iron_condor"}:
-        if premium >= width:
-            raise RiskQueryError("credit must be less than the spread width")
-        max_profit = premium * shares
-        max_loss = (width - premium) * shares
-        credit_to_width = premium / width
-        if strategy == "bull_put_spread":
-            breakeven: Any = strikes["short"] - premium
-        elif strategy == "bear_call_spread":
-            breakeven = strikes["short"] + premium
-        else:
-            breakeven = [strikes["put_short"] - premium, strikes["call_short"] + premium]
-    elif strategy == "cash_secured_put":
-        if premium >= strikes["short"]:
-            raise RiskQueryError("credit must be less than the put strike")
-        max_profit = premium * shares
-        max_loss = (strikes["short"] - premium) * shares
-        credit_to_width = premium / strikes["short"]
-        breakeven = strikes["short"] - premium
-    elif strategy == "covered_call":
-        max_profit = (strikes["short"] - underlying + premium) * shares
-        if max_profit <= 0:
-            raise RiskQueryError("covered_call max profit must be positive at the supplied prices")
-        max_loss = (underlying - premium) * shares
-        if max_loss <= 0:
-            raise RiskQueryError("credit must be less than the underlying price")
-        credit_to_width = premium / underlying
-        breakeven = underlying - premium
-    elif strategy == "long_call":
-        max_profit = None
-        max_loss = premium * shares
-        credit_to_width = None
-        breakeven = strikes["long"] + premium
-    else:
-        if premium >= strikes["long"]:
-            raise RiskQueryError("debit must be less than the put strike")
-        max_profit = (strikes["long"] - premium) * shares
-        max_loss = premium * shares
-        credit_to_width = None
-        breakeven = strikes["long"] - premium
-    return {
-        "max_profit": None if max_profit is None else round(max_profit, 4),
-        "max_loss": round(max_loss, 4),
-        "breakeven": breakeven if isinstance(breakeven, list) else round(breakeven, 6),
-        "credit_to_width": None if credit_to_width is None else round(credit_to_width, 6),
-        "width": round(width, 6),
-    }
-
-
-def _trade_greeks(
-    strategy: str,
-    strikes: dict,
-    underlying: float,
-    dte: int,
-    iv: float,
-    contracts: int,
-    rate: float,
-) -> dict[str, float]:
-    time_years = dte / 365.0
-    shares = CONTRACT_MULTIPLIER * contracts
-
-    def leg(strike: float, option_type: str, sign: float) -> dict[str, float]:
-        greeks = black_scholes_greeks(
-            spot=underlying,
-            strike=strike,
-            time_years=time_years,
-            volatility=iv,
-            rate=rate,
-            option_type=option_type,
-        )
-        return {key: sign * shares * value for key, value in greeks.items()}
-
-    zero = {"delta": 0.0, "gamma": 0.0, "vega": 0.0, "theta": 0.0}
-    total = dict(zero)
-    legs: list[dict[str, float]] = []
-    if strategy == "bull_put_spread":
-        legs = [leg(strikes["short"], "put", -1.0), leg(strikes["long"], "put", 1.0)]
-    elif strategy == "bear_call_spread":
-        legs = [leg(strikes["short"], "call", -1.0), leg(strikes["long"], "call", 1.0)]
-    elif strategy == "cash_secured_put":
-        legs = [leg(strikes["short"], "put", -1.0)]
-    elif strategy == "covered_call":
-        legs = [
-            {"delta": float(shares), "gamma": 0.0, "vega": 0.0, "theta": 0.0},
-            leg(strikes["short"], "call", -1.0),
-        ]
-    elif strategy == "long_call":
-        legs = [leg(strikes["long"], "call", 1.0)]
-    elif strategy == "long_put":
-        legs = [leg(strikes["long"], "put", 1.0)]
-    else:
-        legs = [
-            leg(strikes["put_long"], "put", 1.0),
-            leg(strikes["put_short"], "put", -1.0),
-            leg(strikes["call_short"], "call", -1.0),
-            leg(strikes["call_long"], "call", 1.0),
-        ]
-    for item in legs:
-        for key in total:
-            total[key] += item[key]
-    return {key: round(value, 6) for key, value in total.items()}
-
-
-def _parse_positions(raw: Any) -> list[dict]:
+def _parse_open_positions(raw: Any) -> list[dict[str, Any]]:
     if raw is None:
         return []
     if not isinstance(raw, list):
-        raise RiskQueryError("positions must be an array")
-    if len(raw) > MAX_POSITIONS:
-        raise RiskQueryError(f"positions may contain at most {MAX_POSITIONS} items")
-    parsed = []
+        raise RiskQueryError("open_positions must be an array")
+    if len(raw) > MAX_OPEN_POSITIONS:
+        raise RiskQueryError(f"open_positions may contain at most {MAX_OPEN_POSITIONS} items")
+    parsed: list[dict[str, Any]] = []
     for index, item in enumerate(raw):
-        row = _require_mapping(item, f"positions[{index}]")
+        row = _require_mapping(item, f"open_positions[{index}]")
         symbol = row.get("symbol") or row.get("ticker")
-        if not isinstance(symbol, str) or not symbol.strip() or len(symbol.strip()) > 16:
-            raise RiskQueryError(f"positions[{index}].symbol is required")
-        quantity = _finite(row.get("quantity"), f"positions[{index}].quantity")
-        if quantity == 0:
-            raise RiskQueryError(f"positions[{index}].quantity must not be 0")
-        multiplier = row.get("multiplier", CONTRACT_MULTIPLIER)
-        multiplier_n = _positive(multiplier, f"positions[{index}].multiplier")
+        if symbol is not None:
+            if not isinstance(symbol, str) or not symbol.strip() or len(symbol.strip()) > 16:
+                raise RiskQueryError(f"open_positions[{index}].symbol is invalid")
+            symbol = symbol.strip().upper()
+        risk_dollars = row.get("risk_dollars")
+        if risk_dollars is not None:
+            risk = _non_negative(risk_dollars, f"open_positions[{index}].risk_dollars")
+            parsed.append({"symbol": symbol, "risk_dollars": risk})
+            continue
+        side = _parse_side(row.get("side") or "long")
+        quantity = _positive(row.get("quantity"), f"open_positions[{index}].quantity")
+        entry = _positive(
+            _first(row, "entry_price", "entry"),
+            f"open_positions[{index}].entry_price",
+        )
+        stop = _positive(
+            _first(row, "stop_loss_price", "stop_price", "stop"),
+            f"open_positions[{index}].stop_loss_price",
+        )
+        if side == "long" and not stop < entry:
+            raise RiskQueryError(
+                f"open_positions[{index}] long stop_loss_price must be below entry_price"
+            )
+        if side == "short" and not stop > entry:
+            raise RiskQueryError(
+                f"open_positions[{index}] short stop_loss_price must be above entry_price"
+            )
         parsed.append(
             {
-                "symbol": symbol.strip().upper(),
+                "symbol": symbol,
+                "side": side,
                 "quantity": quantity,
-                "multiplier": multiplier_n,
-                "delta": _finite(row.get("delta"), f"positions[{index}].delta"),
-                "gamma": _finite(row.get("gamma", 0.0), f"positions[{index}].gamma"),
-                "vega": _finite(row.get("vega"), f"positions[{index}].vega"),
-                "theta": _finite(row.get("theta"), f"positions[{index}].theta"),
-                "beta": _finite(row.get("beta", 1.0), f"positions[{index}].beta"),
-                "price": _positive(row.get("price"), f"positions[{index}].price"),
+                "entry_price": entry,
+                "stop_loss_price": stop,
+                "risk_dollars": quantity * abs(entry - stop),
             }
         )
     return parsed
 
 
-def _position_totals(position: dict) -> dict[str, float]:
-    scale = position["quantity"] * position["multiplier"]
-    return {
-        "delta": position["delta"] * scale,
-        "gamma": position["gamma"] * scale,
-        "vega": position["vega"] * scale,
-        "theta": position["theta"] * scale,
-        "beta": position["beta"],
-        "price": position["price"],
-        "symbol": position["symbol"],
-    }
+def _validate_geometry(side: str, entry: float, stop: float, target: float | None) -> None:
+    if stop == entry:
+        raise RiskQueryError("stop distance is 0: stop_loss_price must differ from entry_price")
+    if side == "long" and not stop < entry:
+        raise RiskQueryError("long stop_loss_price must be below entry_price")
+    if side == "short" and not stop > entry:
+        raise RiskQueryError("short stop_loss_price must be above entry_price")
+    if target is None:
+        return
+    if target == entry:
+        raise RiskQueryError("target_price must differ from entry_price")
+    if side == "long" and not target > entry:
+        raise RiskQueryError("long target_price must be above entry_price")
+    if side == "short" and not target < entry:
+        raise RiskQueryError("short target_price must be below entry_price")
 
 
-def _beta_weight(delta: float, price: float, beta: float, spy_price: float) -> float:
-    return delta * beta * (price / spy_price)
-
-
-def _stress_pnl(
+def _check(
+    rule: str,
+    status: str,
+    reason: str,
     *,
-    delta: float,
-    gamma: float,
-    vega: float,
-    theta: float,
-    price: float,
-    beta: float,
-    spy_shock: float,
-    iv_shock: float,
-) -> float:
-    d_spot = price * beta * spy_shock
-    return delta * d_spot + 0.5 * gamma * d_spot * d_spot + vega * iv_shock + theta
+    actual: float | None = None,
+    limit: float | None = None,
+) -> dict[str, Any]:
+    item: dict[str, Any] = {"rule": rule, "status": status, "reason": reason}
+    if actual is not None:
+        item["actual"] = actual
+    if limit is not None:
+        item["limit"] = limit
+    return item
 
 
-def _portfolio(
-    *,
-    positions: list[dict],
-    trade_greeks: dict[str, float],
-    underlying: float,
-    trade_beta: float,
-    spy_price: float,
-    account_balance: float,
-) -> dict:
-    rows = [_position_totals(item) for item in positions]
-    rows.append(
-        {
-            "delta": trade_greeks["delta"],
-            "gamma": trade_greeks["gamma"],
-            "vega": trade_greeks["vega"],
-            "theta": trade_greeks["theta"],
-            "beta": trade_beta,
-            "price": underlying,
-            "symbol": "PROPOSED",
-        }
-    )
-    totals = {"delta": 0.0, "gamma": 0.0, "vega": 0.0, "theta": 0.0, "beta_weighted_delta": 0.0}
-    stress = {
-        "spy_minus_5_iv_plus_5": 0.0,
-        "spy_minus_10_iv_plus_10": 0.0,
-    }
-    for row in rows:
-        totals["delta"] += row["delta"]
-        totals["gamma"] += row["gamma"]
-        totals["vega"] += row["vega"]
-        totals["theta"] += row["theta"]
-        totals["beta_weighted_delta"] += _beta_weight(
-            row["delta"], row["price"], row["beta"], spy_price
-        )
-        stress["spy_minus_5_iv_plus_5"] += _stress_pnl(
-            delta=row["delta"],
-            gamma=row["gamma"],
-            vega=row["vega"],
-            theta=row["theta"],
-            price=row["price"],
-            beta=row["beta"],
-            spy_shock=-0.05,
-            iv_shock=5.0,
-        )
-        stress["spy_minus_10_iv_plus_10"] += _stress_pnl(
-            delta=row["delta"],
-            gamma=row["gamma"],
-            vega=row["vega"],
-            theta=row["theta"],
-            price=row["price"],
-            beta=row["beta"],
-            spy_shock=-0.10,
-            iv_shock=10.0,
-        )
+def _component(name: str, points: float, formula: str, inputs: dict[str, Any]) -> dict[str, Any]:
     return {
-        "spy_price": spy_price,
-        "delta": round(totals["delta"], 6),
-        "gamma": round(totals["gamma"], 6),
-        "vega": round(totals["vega"], 6),
-        "theta": round(totals["theta"], 6),
-        "beta_weighted_delta": round(totals["beta_weighted_delta"], 6),
-        "stress": {
-            "spy_minus_5_iv_plus_5": {
-                "label": "SPY -5% / IV +5",
-                "pnl": round(stress["spy_minus_5_iv_plus_5"], 4),
-                "pnl_pct_of_account": round(
-                    100.0 * stress["spy_minus_5_iv_plus_5"] / account_balance, 6
-                ),
-            },
-            "spy_minus_10_iv_plus_10": {
-                "label": "SPY -10% / IV +10",
-                "pnl": round(stress["spy_minus_10_iv_plus_10"], 4),
-                "pnl_pct_of_account": round(
-                    100.0 * stress["spy_minus_10_iv_plus_10"] / account_balance, 6
-                ),
-            },
-        },
-        "includes_proposed_trade": True,
-        "open_positions": len(positions),
+        "name": name,
+        "points": _round(points, 4),
+        "formula": formula,
+        "inputs": inputs,
     }
 
 
-def _historical(raw: Any) -> Optional[dict]:
-    if raw is None:
-        return None
-    data = _require_mapping(raw, "historical")
-    win_rate = _win_rate(data.get("win_rate"))
-    avg_win = _positive(data.get("avg_win"), "avg_win")
-    avg_loss = _positive(data.get("avg_loss"), "avg_loss")
-    break_even = avg_loss / (avg_win + avg_loss)
-    expected_value = win_rate * avg_win - (1.0 - win_rate) * avg_loss
-    payoff_ratio = avg_win / avg_loss
-    kelly = win_rate - (1.0 - win_rate) / payoff_ratio
-    quarter = max(0.0, kelly / 4.0)
-    return {
-        "win_rate": round(win_rate, 6),
-        "avg_win": round(avg_win, 6),
-        "avg_loss": round(avg_loss, 6),
-        "break_even_win_rate": round(break_even, 6),
-        "expected_value": round(expected_value, 6),
-        "kelly_fraction": round(kelly, 6),
-        "quarter_kelly_cap_pct": round(quarter * 100.0, 6),
-    }
-
-
-def _event(raw: Any) -> Optional[dict]:
-    if raw is None:
-        return None
-    if isinstance(raw, str):
-        event_type = raw.strip().lower()
-        override = None
-    elif isinstance(raw, dict):
-        event_type = str(raw.get("type") or raw.get("event") or "").strip().lower()
-        override = raw.get("override_reason")
-    else:
-        raise RiskQueryError("event must be a string or an object")
-    if event_type not in EVENT_TYPES:
-        raise RiskQueryError("event type must be earnings, cpi, or fomc")
-    reason = None
-    if override is not None:
-        if not isinstance(override, str):
-            raise RiskQueryError("override_reason must be a string")
-        reason = override.strip()
-        if len(reason) > MAX_OVERRIDE_LENGTH:
-            raise RiskQueryError(f"override_reason must be at most {MAX_OVERRIDE_LENGTH} characters")
-        if reason and len(reason) < MIN_OVERRIDE_LENGTH:
-            raise RiskQueryError(
-                f"override_reason must be at least {MIN_OVERRIDE_LENGTH} characters when supplied"
-            )
-        if not reason:
-            reason = None
-    return {"type": event_type, "override_reason": reason}
-
-
-def _risk_caps(raw: Any) -> dict:
-    caps = {"max_risk_pct": DEFAULT_MAX_RISK_PCT, "max_contracts": None, "max_stress_loss_pct": 8.0}
-    if raw is None:
-        return caps
-    data = _require_mapping(raw, "risk_caps")
-    if "max_risk_pct" in data and data["max_risk_pct"] is not None:
-        caps["max_risk_pct"] = _positive(data["max_risk_pct"], "risk_caps.max_risk_pct")
-        if caps["max_risk_pct"] > 100:
-            raise RiskQueryError("risk_caps.max_risk_pct must be at most 100")
-    if "max_contracts" in data and data["max_contracts"] is not None:
-        caps["max_contracts"] = _int_in_range(
-            data["max_contracts"], "risk_caps.max_contracts", 1, MAX_CONTRACTS
-        )
-    if "max_stress_loss_pct" in data and data["max_stress_loss_pct"] is not None:
-        caps["max_stress_loss_pct"] = _positive(
-            data["max_stress_loss_pct"], "risk_caps.max_stress_loss_pct"
-        )
-    return caps
-
-
-def score_setup(payload: Any) -> dict:
-    """Validate a setup payload and return the deterministic risk report."""
+def score_setup(payload: Any) -> dict[str, Any]:
+    """Validate a position-sizing payload and return the deterministic risk report."""
     if not isinstance(payload, dict):
         raise RiskQueryError("JSON object body is required")
 
-    strategy = payload.get("strategy") or payload.get("strategy_type")
-    if not isinstance(strategy, str) or strategy.strip().lower() not in STRATEGIES:
-        raise RiskQueryError("strategy must be one of: " + ", ".join(STRATEGIES))
-    strategy = strategy.strip().lower()
-
-    underlying = _positive(
-        payload.get("underlying_price", payload.get("underlying")), "underlying_price"
+    equity = _positive(
+        _first(payload, "account_equity", "account_balance", "equity"),
+        "account_equity",
     )
-    contracts = payload.get("contracts", 1)
-    contracts = _int_in_range(contracts, "contracts", 1, MAX_CONTRACTS)
-    dte = _int_in_range(payload.get("dte"), "dte", 0, MAX_DTE)
-    iv = _vol(payload.get("iv"), "iv")
-    hv_20 = _vol(payload["hv_20"], "hv_20") if payload.get("hv_20") is not None else None
-    hv_30 = _vol(payload["hv_30"], "hv_30") if payload.get("hv_30") is not None else None
-    account_balance = _positive(payload.get("account_balance"), "account_balance")
-    rate = DEFAULT_RATE if payload.get("rate") is None else _finite(payload.get("rate"), "rate")
-    if rate < -0.05 or rate > 0.25:
-        raise RiskQueryError("rate must be between -0.05 and 0.25")
-    trade_beta = 1.0 if payload.get("beta") is None else _finite(payload.get("beta"), "beta")
+    risk_pct = _parse_risk_pct(_first(payload, "risk_per_trade_pct", "risk_pct"))
+    entry = _positive(_first(payload, "entry_price", "entry"), "entry_price")
+    stop = _positive(
+        _first(payload, "stop_loss_price", "stop_price", "stop"),
+        "stop_loss_price",
+    )
+    target_raw = _first(payload, "target_price", "target")
+    target = None if target_raw is None else _positive(target_raw, "target_price")
+    side = _parse_side(payload.get("side"))
+    _validate_geometry(side, entry, stop, target)
 
-    strikes = _parse_strikes(strategy, payload.get("strikes"), underlying)
-    premium, premium_kind = _premium(strategy, payload)
-    payoff = _payoff(strategy, strikes, premium, contracts, underlying)
-    caps = _risk_caps(payload.get("risk_caps"))
-    event = _event(payload.get("event") if "event" in payload else payload.get("event_flag"))
-    historical = _historical(payload.get("historical") or payload.get("stats"))
-    positions = _parse_positions(payload.get("positions") or payload.get("open_positions"))
-    spy_price = None
-    if positions or payload.get("spy_price") is not None:
-        if payload.get("spy_price") is None:
-            raise RiskQueryError("spy_price is required when positions are supplied")
-        spy_price = _positive(payload.get("spy_price"), "spy_price")
+    heat_in = _parse_optional_pct(
+        _first(payload, "current_portfolio_heat_pct", "portfolio_heat_pct"),
+        "current_portfolio_heat_pct",
+    )
+    daily_dd = _parse_optional_pct(
+        _first(payload, "recent_daily_drawdown_pct", "daily_drawdown_pct"),
+        "recent_daily_drawdown_pct",
+    )
+    weekly_dd = _parse_optional_pct(
+        _first(payload, "recent_weekly_drawdown_pct", "weekly_drawdown_pct"),
+        "recent_weekly_drawdown_pct",
+    )
+    consecutive = _parse_consecutive_losses(payload.get("consecutive_losses"))
+    positions = _parse_open_positions(
+        payload.get("open_positions") if "open_positions" in payload else payload.get("positions")
+    )
+    limits = _parse_rule_limits(payload)
 
-    trade_greeks = _trade_greeks(strategy, strikes, underlying, dte, iv, contracts, rate)
-    risk_pct = 100.0 * payoff["max_loss"] / account_balance
-    implied_daily_move = iv / 16.0
+    stop_distance = abs(entry - stop)
+    stop_distance_pct = 100.0 * stop_distance / entry
+    unit_risk = stop_distance
+    dollar_risk_budget = equity * (risk_pct / 100.0)
+    exact_units = dollar_risk_budget / unit_risk
+    sized_units = math.floor(exact_units)
+    cash_cap_units = math.floor(equity / entry)
+    capped_by_cash = sized_units > cash_cap_units
+    suggested_units = min(sized_units, cash_cap_units)
+    suggested_notional = suggested_units * entry
+    actual_dollar_risk = suggested_units * unit_risk
 
-    reasons: list[str] = []
-    hard_skip = False
-    score = 100
+    r_multiple = None
+    reward_distance = None
+    if target is not None:
+        reward_distance = abs(target - entry)
+        r_multiple = reward_distance / stop_distance
 
-    if caps["max_contracts"] is not None and contracts > caps["max_contracts"]:
-        hard_skip = True
-        reasons.append(
-            f"contracts {contracts} exceed risk_caps.max_contracts {caps['max_contracts']}"
+    positions_heat_dollars = sum(float(item["risk_dollars"]) for item in positions)
+    computed_heat_pct = 100.0 * positions_heat_dollars / equity
+    if heat_in is not None:
+        current_heat_pct = heat_in
+        heat_source = "current_portfolio_heat_pct"
+    elif positions:
+        current_heat_pct = computed_heat_pct
+        heat_source = "open_positions"
+    else:
+        current_heat_pct = 0.0
+        heat_source = "none"
+    added_heat_pct = 100.0 * actual_dollar_risk / equity
+    post_trade_heat_pct = current_heat_pct + added_heat_pct
+
+    max_daily = float(limits["max_daily_loss_pct"])
+    max_heat = float(limits["max_heat_pct"])
+    min_rr = float(limits["min_rr_ratio"])
+    max_losses = int(limits["max_consecutive_losses_before_cooldown"])
+
+    checks: list[dict[str, Any]] = []
+
+    checks.append(
+        _check(
+            "stop_geometry",
+            "pass",
+            (
+                f"{side} stop_loss_price {stop} is on the loss side of entry_price {entry}; "
+                f"stop distance is {_round(stop_distance)} ({_round(stop_distance_pct)}%)"
+            ),
+            actual=_round(stop_distance),
         )
-        score -= 40
+    )
 
-    if risk_pct > caps["max_risk_pct"]:
-        hard_skip = True
-        reasons.append(
-            f"max loss is {risk_pct:.4f}% of account, above the {caps['max_risk_pct']}% cap"
+    if risk_pct > ELEVATED_RISK_PCT:
+        checks.append(
+            _check(
+                "risk_per_trade_pct",
+                "caution",
+                (
+                    f"risk_per_trade_pct {risk_pct} is above {ELEVATED_RISK_PCT} "
+                    f"and inside the allowed {MIN_RISK_PCT} to {MAX_RISK_PCT} range"
+                ),
+                actual=risk_pct,
+                limit=MAX_RISK_PCT,
+            )
         )
-        score -= 40
-    elif risk_pct > caps["max_risk_pct"] * 0.75:
-        reasons.append(
-            f"max loss is {risk_pct:.4f}% of account, close to the {caps['max_risk_pct']}% cap"
+    else:
+        checks.append(
+            _check(
+                "risk_per_trade_pct",
+                "pass",
+                (
+                    f"risk_per_trade_pct {risk_pct} is inside the allowed "
+                    f"{MIN_RISK_PCT} to {MAX_RISK_PCT} range"
+                ),
+                actual=risk_pct,
+                limit=MAX_RISK_PCT,
+            )
         )
-        score -= 15
-    elif risk_pct > 1.0:
-        score -= 8
-        reasons.append(f"max loss is {risk_pct:.4f}% of account")
 
-    credit_to_width = payoff["credit_to_width"]
-    if strategy in {"bull_put_spread", "bear_call_spread", "iron_condor"} and credit_to_width is not None:
-        if credit_to_width < 0.15:
-            score -= 20
-            reasons.append(f"credit_to_width {credit_to_width:.4f} is below 0.15")
-        elif credit_to_width < 0.25:
-            score -= 8
-            reasons.append(f"credit_to_width {credit_to_width:.4f} is below 0.25")
-
-    if dte < 7:
-        score -= 15
-        reasons.append(f"dte {dte} is inside 7 days")
-    elif dte > 60:
-        score -= 5
-        reasons.append(f"dte {dte} is beyond 60 days")
-
-    hv_ref = hv_20 if hv_20 is not None else hv_30
-    if hv_ref is not None:
-        iv_hv = iv / hv_ref
-        if strategy in SHORT_PREMIUM and iv_hv < 0.9:
-            score -= 12
-            reasons.append(f"IV/HV {iv_hv:.4f} is below 0.90 for a short-premium setup")
-        if strategy not in SHORT_PREMIUM and iv_hv > 1.3:
-            score -= 12
-            reasons.append(f"IV/HV {iv_hv:.4f} is above 1.30 for a long-premium setup")
-
-    event_block = {
-        "flagged": event is not None,
-        "type": None if event is None else event["type"],
-        "override_reason": None if event is None else event["override_reason"],
-        "short_premium": strategy in SHORT_PREMIUM,
-        "blocked": False,
-    }
-    if event is not None:
-        if strategy in SHORT_PREMIUM and not event["override_reason"]:
-            hard_skip = True
-            event_block["blocked"] = True
-            reasons.append(
-                f"short-premium setup across {event['type']} requires a written override_reason"
+    if suggested_units < 1:
+        checks.append(
+            _check(
+                "position_size",
+                "fail",
+                (
+                    f"dollar risk budget {_round(dollar_risk_budget, 4)} / unit risk "
+                    f"{_round(unit_risk)} floors to {suggested_units} units after the cash cap"
+                ),
+                actual=suggested_units,
+                limit=1,
             )
-            score -= 50
-        elif strategy in SHORT_PREMIUM:
-            score -= 20
-            reasons.append(
-                f"short-premium setup across {event['type']} with written override_reason"
-            )
-        else:
-            score -= 8
-            reasons.append(f"long-premium setup across {event['type']}")
-
-    portfolio = None
-    if positions:
-        portfolio = _portfolio(
-            positions=positions,
-            trade_greeks=trade_greeks,
-            underlying=underlying,
-            trade_beta=trade_beta,
-            spy_price=spy_price,
-            account_balance=account_balance,
         )
-        worst = portfolio["stress"]["spy_minus_10_iv_plus_10"]["pnl_pct_of_account"]
-        if worst < -caps["max_stress_loss_pct"]:
-            hard_skip = True
-            reasons.append(
-                f"SPY -10% / IV +10 stress loss is {worst:.4f}% of account, "
-                f"beyond the {caps['max_stress_loss_pct']}% guard"
+    elif capped_by_cash:
+        checks.append(
+            _check(
+                "position_size",
+                "caution",
+                (
+                    f"risk-budget size {sized_units} units exceeds cash cap {cash_cap_units} "
+                    f"units at entry_price {entry}; suggested size is {suggested_units}"
+                ),
+                actual=suggested_units,
+                limit=cash_cap_units,
             )
-            score -= 35
-        elif worst < -caps["max_stress_loss_pct"] * 0.6:
-            score -= 12
-            reasons.append(f"SPY -10% / IV +10 stress loss is {worst:.4f}% of account")
-
-    hist_out = None
-    if historical is not None:
-        hist_out = historical
-        if historical["expected_value"] < 0:
-            score -= 25
-            reasons.append("historical expected_value is negative")
-        if historical["win_rate"] < historical["break_even_win_rate"]:
-            score -= 15
-            reasons.append("historical win_rate is below break_even_win_rate")
-        if historical["quarter_kelly_cap_pct"] == 0:
-            score -= 10
-            reasons.append("quarter_kelly_cap_pct is 0")
-        elif risk_pct > historical["quarter_kelly_cap_pct"]:
-            score -= 12
-            reasons.append(
-                "risk_pct_of_account is above the historical quarter_kelly_cap_pct"
+        )
+    else:
+        checks.append(
+            _check(
+                "position_size",
+                "pass",
+                (
+                    f"suggested size is {suggested_units} units "
+                    f"(floor of {_round(exact_units)} from dollar risk "
+                    f"{_round(dollar_risk_budget, 4)} / unit risk {_round(unit_risk)})"
+                ),
+                actual=suggested_units,
             )
+        )
 
-    score = max(0, min(100, int(score)))
-    if score < PASS_SCORE:
-        hard_skip = True
-        reasons.append(f"score {score} is below the pass threshold of {PASS_SCORE}")
-    if not reasons:
-        reasons.append("setup is inside the supplied risk caps and scoring rules")
+    if daily_dd is None:
+        checks.append(
+            _check(
+                "max_daily_loss_pct",
+                "skipped",
+                "recent_daily_drawdown_pct was not supplied",
+                limit=max_daily,
+            )
+        )
+    elif daily_dd >= max_daily:
+        checks.append(
+            _check(
+                "max_daily_loss_pct",
+                "fail",
+                (
+                    f"recent_daily_drawdown_pct {daily_dd} is at or above "
+                    f"max_daily_loss_pct {max_daily}"
+                ),
+                actual=daily_dd,
+                limit=max_daily,
+            )
+        )
+    elif daily_dd >= max_daily * CAUTION_FRACTION:
+        checks.append(
+            _check(
+                "max_daily_loss_pct",
+                "caution",
+                (
+                    f"recent_daily_drawdown_pct {daily_dd} is at least "
+                    f"{int(CAUTION_FRACTION * 100)}% of max_daily_loss_pct {max_daily}"
+                ),
+                actual=daily_dd,
+                limit=max_daily,
+            )
+        )
+    else:
+        checks.append(
+            _check(
+                "max_daily_loss_pct",
+                "pass",
+                (
+                    f"recent_daily_drawdown_pct {daily_dd} is below "
+                    f"max_daily_loss_pct {max_daily}"
+                ),
+                actual=daily_dd,
+                limit=max_daily,
+            )
+        )
 
-    verdict = "SKIP" if hard_skip else "PASS"
-    result = {
-        "verdict": verdict,
-        "score": score,
-        "reasons": reasons,
-        "strategy": strategy,
-        "max_profit": payoff["max_profit"],
-        "max_loss": payoff["max_loss"],
-        "breakeven": payoff["breakeven"],
-        "credit_to_width": payoff["credit_to_width"],
-        "risk_pct_of_account": round(risk_pct, 6),
-        "implied_daily_move": round(implied_daily_move, 8),
-        "premium": premium,
-        "premium_kind": premium_kind,
-        "contracts": contracts,
-        "dte": dte,
-        "iv": round(iv, 8),
-        "hv_20": None if hv_20 is None else round(hv_20, 8),
-        "hv_30": None if hv_30 is None else round(hv_30, 8),
-        "greeks": trade_greeks,
-        "event_risk": event_block,
+    weekly_limit = max_daily * 2.0
+    if weekly_dd is None:
+        checks.append(
+            _check(
+                "weekly_drawdown",
+                "skipped",
+                "recent_weekly_drawdown_pct was not supplied",
+                limit=_round(weekly_limit),
+            )
+        )
+    elif weekly_dd >= weekly_limit:
+        checks.append(
+            _check(
+                "weekly_drawdown",
+                "fail",
+                (
+                    f"recent_weekly_drawdown_pct {weekly_dd} is at or above "
+                    f"2 times max_daily_loss_pct ({_round(weekly_limit)})"
+                ),
+                actual=weekly_dd,
+                limit=_round(weekly_limit),
+            )
+        )
+    elif weekly_dd >= weekly_limit * CAUTION_FRACTION:
+        checks.append(
+            _check(
+                "weekly_drawdown",
+                "caution",
+                (
+                    f"recent_weekly_drawdown_pct {weekly_dd} is at least "
+                    f"{int(CAUTION_FRACTION * 100)}% of the weekly guard {_round(weekly_limit)}"
+                ),
+                actual=weekly_dd,
+                limit=_round(weekly_limit),
+            )
+        )
+    else:
+        checks.append(
+            _check(
+                "weekly_drawdown",
+                "pass",
+                (
+                    f"recent_weekly_drawdown_pct {weekly_dd} is below the weekly guard "
+                    f"{_round(weekly_limit)}"
+                ),
+                actual=weekly_dd,
+                limit=_round(weekly_limit),
+            )
+        )
+
+    if post_trade_heat_pct > max_heat:
+        checks.append(
+            _check(
+                "max_heat_pct",
+                "fail",
+                (
+                    f"post-trade portfolio heat {_round(post_trade_heat_pct)}% is above "
+                    f"max_heat_pct {max_heat}"
+                ),
+                actual=_round(post_trade_heat_pct),
+                limit=max_heat,
+            )
+        )
+    elif post_trade_heat_pct >= max_heat * CAUTION_FRACTION:
+        checks.append(
+            _check(
+                "max_heat_pct",
+                "caution",
+                (
+                    f"post-trade portfolio heat {_round(post_trade_heat_pct)}% is at least "
+                    f"{int(CAUTION_FRACTION * 100)}% of max_heat_pct {max_heat}"
+                ),
+                actual=_round(post_trade_heat_pct),
+                limit=max_heat,
+            )
+        )
+    else:
+        checks.append(
+            _check(
+                "max_heat_pct",
+                "pass",
+                (
+                    f"post-trade portfolio heat {_round(post_trade_heat_pct)}% is within "
+                    f"max_heat_pct {max_heat}"
+                ),
+                actual=_round(post_trade_heat_pct),
+                limit=max_heat,
+            )
+        )
+
+    if r_multiple is None:
+        checks.append(
+            _check(
+                "min_rr_ratio",
+                "skipped",
+                "target_price was not supplied, so reward-to-risk is not checked",
+                limit=min_rr,
+            )
+        )
+    elif r_multiple < min_rr:
+        checks.append(
+            _check(
+                "min_rr_ratio",
+                "fail",
+                (
+                    f"reward-to-risk {_round(r_multiple)} is below min_rr_ratio {min_rr}"
+                ),
+                actual=_round(r_multiple),
+                limit=min_rr,
+            )
+        )
+    elif r_multiple < min_rr * 1.1:
+        checks.append(
+            _check(
+                "min_rr_ratio",
+                "caution",
+                (
+                    f"reward-to-risk {_round(r_multiple)} is within 10% of min_rr_ratio {min_rr}"
+                ),
+                actual=_round(r_multiple),
+                limit=min_rr,
+            )
+        )
+    else:
+        checks.append(
+            _check(
+                "min_rr_ratio",
+                "pass",
+                f"reward-to-risk {_round(r_multiple)} meets min_rr_ratio {min_rr}",
+                actual=_round(r_multiple),
+                limit=min_rr,
+            )
+        )
+
+    if consecutive is None:
+        checks.append(
+            _check(
+                "max_consecutive_losses_before_cooldown",
+                "skipped",
+                "consecutive_losses was not supplied",
+                limit=max_losses,
+            )
+        )
+    elif consecutive >= max_losses:
+        checks.append(
+            _check(
+                "max_consecutive_losses_before_cooldown",
+                "fail",
+                (
+                    f"consecutive_losses {consecutive} is at or above "
+                    f"max_consecutive_losses_before_cooldown {max_losses}"
+                ),
+                actual=consecutive,
+                limit=max_losses,
+            )
+        )
+    elif consecutive == max_losses - 1:
+        checks.append(
+            _check(
+                "max_consecutive_losses_before_cooldown",
+                "caution",
+                (
+                    f"consecutive_losses {consecutive} is one below "
+                    f"max_consecutive_losses_before_cooldown {max_losses}"
+                ),
+                actual=consecutive,
+                limit=max_losses,
+            )
+        )
+    else:
+        checks.append(
+            _check(
+                "max_consecutive_losses_before_cooldown",
+                "pass",
+                (
+                    f"consecutive_losses {consecutive} is below "
+                    f"max_consecutive_losses_before_cooldown {max_losses}"
+                ),
+                actual=consecutive,
+                limit=max_losses,
+            )
+        )
+
+    risk_span = MAX_RISK_PCT - MIN_RISK_PCT
+    risk_points = 30.0 * (risk_pct - MIN_RISK_PCT) / risk_span
+    if stop_distance_pct < 0.25:
+        stop_points = 15.0
+        stop_formula = "15 if stop_distance_pct < 0.25 else tiered"
+    elif stop_distance_pct < 0.5:
+        stop_points = 8.0
+        stop_formula = "8 if 0.25 <= stop_distance_pct < 0.5"
+    elif stop_distance_pct > 15:
+        stop_points = 12.0
+        stop_formula = "12 if stop_distance_pct > 15"
+    elif stop_distance_pct > 8:
+        stop_points = 6.0
+        stop_formula = "6 if 8 < stop_distance_pct <= 15"
+    else:
+        stop_points = 2.0
+        stop_formula = "2 if 0.5 <= stop_distance_pct <= 8"
+    heat_points = 25.0 * min(1.0, post_trade_heat_pct / max_heat)
+    daily_for_score = 0.0 if daily_dd is None else daily_dd
+    drawdown_points = 20.0 * min(1.0, daily_for_score / max_daily)
+    streak_for_score = 0 if consecutive is None else consecutive
+    streak_points = 15.0 * min(1.0, streak_for_score / max_losses)
+    if r_multiple is None:
+        rr_points = 5.0
+        rr_formula = "5 when target_price is omitted"
+    elif r_multiple < min_rr:
+        rr_points = 15.0
+        rr_formula = "15 when reward_to_risk < min_rr_ratio"
+    elif r_multiple < 2.0:
+        rr_points = 8.0
+        rr_formula = "8 when min_rr_ratio <= reward_to_risk < 2"
+    else:
+        rr_points = 2.0
+        rr_formula = "2 when reward_to_risk >= 2"
+    concentration = suggested_notional / equity
+    concentration_points = 10.0 * min(1.0, concentration)
+
+    breakdown = [
+        _component(
+            "risk_per_trade",
+            risk_points,
+            "30 * (risk_per_trade_pct - 0.05) / (10 - 0.05)",
+            {"risk_per_trade_pct": risk_pct},
+        ),
+        _component(
+            "stop_distance",
+            stop_points,
+            stop_formula,
+            {"stop_distance_pct": _round(stop_distance_pct)},
+        ),
+        _component(
+            "portfolio_heat",
+            heat_points,
+            "25 * min(1, post_trade_portfolio_heat_pct / max_heat_pct)",
+            {
+                "post_trade_portfolio_heat_pct": _round(post_trade_heat_pct),
+                "max_heat_pct": max_heat,
+            },
+        ),
+        _component(
+            "daily_drawdown",
+            drawdown_points,
+            "20 * min(1, recent_daily_drawdown_pct / max_daily_loss_pct); 0 if omitted",
+            {
+                "recent_daily_drawdown_pct": daily_dd,
+                "max_daily_loss_pct": max_daily,
+            },
+        ),
+        _component(
+            "loss_streak",
+            streak_points,
+            "15 * min(1, consecutive_losses / max_consecutive_losses_before_cooldown); 0 if omitted",
+            {
+                "consecutive_losses": consecutive,
+                "max_consecutive_losses_before_cooldown": max_losses,
+            },
+        ),
+        _component(
+            "reward_to_risk",
+            rr_points,
+            rr_formula,
+            {"reward_to_risk": None if r_multiple is None else _round(r_multiple), "min_rr_ratio": min_rr},
+        ),
+        _component(
+            "notional_concentration",
+            concentration_points,
+            "10 * min(1, suggested_notional / account_equity)",
+            {
+                "suggested_notional": _round(suggested_notional, 4),
+                "account_equity": equity,
+            },
+        ),
+    ]
+    raw_score = sum(item["points"] for item in breakdown)
+    risk_score = int(max(0, min(100, round(raw_score))))
+
+    statuses = {item["status"] for item in checks}
+    if "fail" in statuses:
+        overall = "block"
+    elif "caution" in statuses:
+        overall = "caution"
+    else:
+        overall = "pass"
+
+    return {
         "disclaimer": DISCLAIMER,
+        "side": side,
+        "account_equity": equity,
+        "risk_per_trade_pct": risk_pct,
+        "entry_price": entry,
+        "stop_loss_price": stop,
+        "target_price": target,
+        "unit_risk": _round(unit_risk),
+        "dollar_risk_budget": _round(dollar_risk_budget, 4),
+        "dollar_risk": _round(actual_dollar_risk, 4),
+        "stop_distance": _round(stop_distance),
+        "stop_distance_pct": _round(stop_distance_pct),
+        "suggested_max_units": suggested_units,
+        "suggested_max_units_exact": _round(exact_units),
+        "suggested_notional": _round(suggested_notional, 4),
+        "reward_to_risk": None if r_multiple is None else _round(r_multiple),
+        "current_portfolio_heat_pct": _round(current_heat_pct),
+        "portfolio_heat_source": heat_source,
+        "post_trade_portfolio_heat_pct": _round(post_trade_heat_pct),
+        "rule_limits": limits,
+        "rule_checks": checks,
+        "overall_status": overall,
+        "risk_score": risk_score,
+        "risk_score_breakdown": breakdown,
+        "open_positions_count": len(positions),
     }
-    if portfolio is not None:
-        result["portfolio"] = portfolio
-    if hist_out is not None:
-        result["break_even_win_rate"] = hist_out["break_even_win_rate"]
-        result["expected_value"] = hist_out["expected_value"]
-        result["quarter_kelly_cap_pct"] = hist_out["quarter_kelly_cap_pct"]
-        result["historical"] = hist_out
-    return result

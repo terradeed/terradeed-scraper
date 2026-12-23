@@ -20,7 +20,8 @@
       "method": "POST",
       "price": "0.01",
       "currency": "USDC",
-      "network": "base"
+      "network": "base",
+      "description": "Same scrape contract as POST /scrape. Optional network.urls captures matching background JSON or text responses."
     },
     {
       "type": "http",
