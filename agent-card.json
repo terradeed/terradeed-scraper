@@ -97,6 +97,24 @@
     },
     {
       "type": "http",
+      "url": "https://api.terradeed.co.uk/v1/trading/position-risk",
+      "method": "POST",
+      "price": "0.01",
+      "currency": "USDC",
+      "network": "base",
+      "description": "Deterministic position-sizing and trade-rule math. Not financial advice or a trade signal."
+    },
+    {
+      "type": "http",
+      "url": "https://api.terradeed.co.uk/v1/trading/macro-catalysts",
+      "method": "GET",
+      "price": "0.01",
+      "currency": "USDC",
+      "network": "base",
+      "description": "Upcoming FOMC, CPI, NFP, BoE and ticker earnings dates. Missing sources are reported honestly."
+    },
+    {
+      "type": "http",
       "url": "https://api.terradeed.co.uk/v1/plans",
       "method": "GET",
       "price": "free",

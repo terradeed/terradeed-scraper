@@ -66,6 +66,8 @@ PAY_PER_CALL = (
     {"path": "/v1/uk/rns", "method": "GET", "price_usd": 0.02},
     {"path": "/v1/trading/risk-score", "method": "POST", "price_usd": 0.01},
     {"path": "/v1/trading/catalysts", "method": "GET", "price_usd": 0.01},
+    {"path": "/v1/trading/position-risk", "method": "POST", "price_usd": 0.01},
+    {"path": "/v1/trading/macro-catalysts", "method": "GET", "price_usd": 0.01},
 )
 
 _db_path = "./terradeed.db"
