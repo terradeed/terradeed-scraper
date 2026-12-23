@@ -2,6 +2,6 @@
   "$schema": "https://glama.ai/mcp/schemas/server.json",
   "maintainers": ["terradeed"],
   "name": "Terradeed Scrape API",
-  "description": "Pay-per-call web data for AI agents on Base. POST /scrape and POST /v1/scrape at $0.01, POST /extract at $0.05, POST /extract/property at $0.10, GET /v1/uk/tenders at $0.02, GET /v1/uk/company at $0.01, GET /v1/uk/company/search at $0.01, GET /v1/uk/rns at $0.02, POST /v1/trading/risk-score at $0.01, and GET /v1/trading/catalysts at $0.01, in USDC via x402 or a monthly API key. GET /v1/uk/grants and GET /v1/plans are free.",
+  "description": "Pay-per-call web data for AI agents on Base. POST /scrape and POST /v1/scrape at $0.01, POST /extract at $0.05, POST /extract/property at $0.10, GET /v1/uk/tenders at $0.02, GET /v1/uk/company at $0.01, GET /v1/uk/company/search at $0.01, GET /v1/uk/rns at $0.02, POST /v1/trading/risk-score at $0.01, GET /v1/trading/catalysts at $0.01, POST /v1/trading/position-risk at $0.01, and GET /v1/trading/macro-catalysts at $0.01, in USDC via x402 or a monthly API key. GET /v1/uk/grants and GET /v1/plans are free.",
   "repository": "https://github.com/terradeed/terradeed-scraper"
 }

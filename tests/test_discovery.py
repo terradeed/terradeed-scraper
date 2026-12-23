@@ -22,6 +22,8 @@ PAID = [
     ("get", "/v1/uk/rns", main.RNS_PRICE, main.RNS_REQUIREMENTS, "0.020000"),
     ("post", "/v1/trading/risk-score", main.RISK_PRICE, main.RISK_REQUIREMENTS, "0.010000"),
     ("get", "/v1/trading/catalysts", main.CATALYST_PRICE, main.CATALYST_REQUIREMENTS, "0.010000"),
+    ("post", "/v1/trading/position-risk", main.POSITION_RISK_PRICE, main.POSITION_RISK_REQUIREMENTS, "0.010000"),
+    ("get", "/v1/trading/macro-catalysts", main.MACRO_CATALYST_PRICE, main.MACRO_CATALYST_REQUIREMENTS, "0.010000"),
 ]
 DASHES = ("\u2014", "\u2013")
 
@@ -44,6 +46,8 @@ def test_prices_are_unchanged():
         ("GET", "/v1/uk/rns"),
         ("POST", "/v1/trading/risk-score"),
         ("GET", "/v1/trading/catalysts"),
+        ("POST", "/v1/trading/position-risk"),
+        ("GET", "/v1/trading/macro-catalysts"),
     }
     for _method, _path, label, requirements, decimal in PAID:
         assert label in {"$0.01", "$0.05", "$0.10", "$0.02"}

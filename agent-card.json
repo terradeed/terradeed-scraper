@@ -20,7 +20,8 @@
       "method": "POST",
       "price": "0.01",
       "currency": "USDC",
-      "network": "base"
+      "network": "base",
+      "description": "Same scrape contract as POST /scrape. Optional network.urls captures matching background JSON or text responses."
     },
     {
       "type": "http",
@@ -93,6 +94,24 @@
       "price": "0.01",
       "currency": "USDC",
       "network": "base"
+    },
+    {
+      "type": "http",
+      "url": "https://api.terradeed.co.uk/v1/trading/position-risk",
+      "method": "POST",
+      "price": "0.01",
+      "currency": "USDC",
+      "network": "base",
+      "description": "Deterministic position-sizing and trade-rule math. Not financial advice or a trade signal."
+    },
+    {
+      "type": "http",
+      "url": "https://api.terradeed.co.uk/v1/trading/macro-catalysts",
+      "method": "GET",
+      "price": "0.01",
+      "currency": "USDC",
+      "network": "base",
+      "description": "Upcoming FOMC, CPI, NFP, BoE and ticker earnings dates. Missing sources are reported honestly."
     },
     {
       "type": "http",

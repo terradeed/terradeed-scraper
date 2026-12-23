@@ -20,6 +20,8 @@ Pay-per-use web scraping, UK public data, and deterministic trading utilities fo
 | `GET /v1/uk/grants` | free | UK grant and funding schemes from GOV.UK (OGL v3.0), filter by keyword, region and type |
 | `POST /v1/trading/risk-score` | $0.01 USDC | Deterministic options risk math and a PASS or SKIP rules check. Not financial advice or a trade signal |
 | `GET /v1/trading/catalysts` | $0.01 USDC | Upcoming US FOMC and CPI dates, plus recent UK RNS filings when requested |
+| `POST /v1/trading/position-risk` | $0.01 USDC | Deterministic position-sizing and trade-rule math. Not financial advice or a trade signal |
+| `GET /v1/trading/macro-catalysts` | $0.01 USDC | Upcoming FOMC, CPI, NFP, BoE and ticker earnings dates. Missing sources are reported honestly |
 | `GET /v1/plans` | free | Monthly API-key plans and pay-per-call x402 prices |
 
 `/scrape`, `/v1/scrape`, and `/extract` support static scraping and JS rendering via Playwright for SPAs and dynamic sites. `/v1/scrape` accepts the same body as `/scrape`. Optional `network.urls` captures matching background JSON or text responses from the rendered page.
@@ -74,6 +76,18 @@ The response includes `verdict`, `score`, `reasons`, `max_profit`, `max_loss`, `
 ### GET /v1/trading/catalysts
 
 $0.01 USDC per call, or one monthly API-key call. Query: `ticker` (optional), `days` (default 14, max 90), `type` (`all`, `macro`, or `uk_rns`). Returns upcoming US FOMC and CPI dates for 2026-2027. When a UK ticker or `type=uk_rns` is requested, recent National Storage Mechanism filings are included from the same archive as `/v1/uk/rns`.
+
+### POST /v1/trading/position-risk
+
+$0.01 USDC per call, or one monthly API-key call. Deterministic software and user-defined rules math only. The response is not financial advice, not a buy or sell signal, not a price prediction, and not an instruction to execute a trade.
+
+Send a JSON body with `account_equity`, `entry_price`, `stop_loss_price`, and `side` (`long` or `short`). Optional fields: `risk_per_trade_pct` (default 1.0, validated 0.05 to 10), `target_price`, `open_positions`, `current_portfolio_heat_pct`, `recent_daily_drawdown_pct`, `recent_weekly_drawdown_pct`, `consecutive_losses`, and `rule_limits` (`max_daily_loss_pct`, `max_heat_pct`, `min_rr_ratio`, `max_consecutive_losses_before_cooldown`). Payload limit 32768 bytes.
+
+The response includes dollar and unit risk, suggested max position size (units and notional), stop distance percent, reward-to-risk when a target is given, post-trade portfolio heat, a `rule_checks` array, `overall_status` (`pass`, `caution`, or `block`), a 0-100 `risk_score` with a component breakdown, and a `disclaimer`.
+
+### GET /v1/trading/macro-catalysts
+
+$0.01 USDC per call, or one monthly API-key call. Query: optional `symbols` (comma-separated tickers, max 10), `days` (1 to 30, default 7), `include_macro` (default true). Returns upcoming FOMC, CPI, NFP and Bank of England dates from published schedules, plus ticker earnings dates from free public sources with in-memory TTL caching. If a live source is unavailable, `source_status` reports that honestly and the list stays empty or partial. Dates are never invented.
 
 ### GET /v1/plans
 

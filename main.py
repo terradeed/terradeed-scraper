@@ -1,7 +1,7 @@
 """
 TerraDeed Labs - Web Scraping API
 Dual Authentication: x402 USDC + API Keys
-Version 0.12.0 - trading risk math, catalyst calendar, and monthly Stripe API keys
+Version 0.13.0 - trading risk math, catalyst calendar, position-risk, macro-catalysts, and monthly Stripe API keys
 """
 
 import asyncio
@@ -53,6 +53,10 @@ from uk_companies import (
 from trading_risk import DISCLAIMER as RISK_DISCLAIMER
 from trading_risk import MAX_PAYLOAD_BYTES, RiskQueryError, score_setup
 from trading_catalysts import CatalystQueryError, build_calendar
+from trading_position_risk import DISCLAIMER as POSITION_RISK_DISCLAIMER
+from trading_position_risk import PositionRiskQueryError
+from trading_position_risk import score_setup as score_position_risk
+from trading_macro_catalysts import MacroCatalystQueryError, MacroCatalystService
 import stripe_billing
 from stripe_billing import BillingError
 
@@ -74,7 +78,11 @@ RISK_PRICE = "$0.01"
 RISK_CREDITS = 1
 CATALYST_PRICE = "$0.01"
 CATALYST_CREDITS = 1
-APP_VERSION = "0.12.0"
+POSITION_RISK_PRICE = "$0.01"
+POSITION_RISK_CREDITS = 1
+MACRO_CATALYST_PRICE = "$0.01"
+MACRO_CATALYST_CREDITS = 1
+APP_VERSION = "0.13.0"
 API_TITLE = "Terradeed Scrape API"
 USDC_DECIMALS = 6
 NETWORK_CLIENT = "base"
@@ -401,6 +409,8 @@ def api_description() -> str:
         f"GET /v1/uk/rns returns UK listed company regulatory announcements ({RNS_PRICE}). "
         f"POST /v1/trading/risk-score returns deterministic options risk math ({RISK_PRICE}). "
         f"GET /v1/trading/catalysts returns the FOMC, CPI and UK RNS calendar ({CATALYST_PRICE}). "
+        f"POST /v1/trading/position-risk returns deterministic position-sizing and trade-rule math ({POSITION_RISK_PRICE}). "
+        f"GET /v1/trading/macro-catalysts returns upcoming FOMC, CPI, NFP, BoE and earnings dates ({MACRO_CATALYST_PRICE}). "
         "GET /v1/uk/grants is free and lists UK government grant and funding schemes from GOV.UK. "
         "GET /v1/plans lists monthly API-key plans and pay-per-call prices. "
         "A call without payment returns HTTP 402. "
@@ -428,6 +438,9 @@ def api_guidance() -> str:
         f"POST /v1/trading/risk-score ({RISK_PRICE}) takes a JSON options setup and returns "
         "deterministic max profit, max loss, breakeven and a PASS or SKIP rules check. "
         f"GET /v1/trading/catalysts ({CATALYST_PRICE}) takes optional ticker, days and type. "
+        f"POST /v1/trading/position-risk ({POSITION_RISK_PRICE}) takes account equity, risk percent, entry, stop, "
+        "and side, and returns position size, rule checks, and a 0-100 risk score. Not financial advice. "
+        f"GET /v1/trading/macro-catalysts ({MACRO_CATALYST_PRICE}) takes optional symbols, days and include_macro. "
         "GET /v1/plans lists monthly Stripe API-key plans. "
         "An API key in Authorization: Bearer or X-API-Key is accepted instead of x402. "
         "Payment is taken only when the response is successful and contains usable content."
@@ -1124,6 +1137,88 @@ CATALYST_BAZAAR_EXT = {
     }
 }
 
+POSITION_RISK_RESOURCE = {
+    "url": f"{BASE_URL}/v1/trading/position-risk",
+    "description": "Deterministic trade-rule and position-sizing math from account equity, risk percent, entry, stop, and side. Returns unit risk, suggested size, portfolio heat, rule checks, and a 0-100 risk score. Not financial advice or a trade signal.",
+    "mimeType": "application/json",
+}
+
+POSITION_RISK_REQUIREMENTS = _usd_requirements("10000")
+
+POSITION_RISK_BAZAAR_EXT = {
+    "bazaar": {
+        "info": {
+            "input": {
+                "type": "http",
+                "method": "POST",
+                "bodyType": "json",
+                "body": {
+                    "account_equity": 50000,
+                    "risk_per_trade_pct": 1.0,
+                    "entry_price": 100,
+                    "stop_loss_price": 95,
+                    "target_price": 110,
+                    "side": "long",
+                },
+            },
+            "output": {
+                "type": "json",
+                "example": {
+                    "overall_status": "pass",
+                    "risk_score": 28,
+                    "suggested_max_units": 100,
+                    "dollar_risk": 500,
+                    "disclaimer": POSITION_RISK_DISCLAIMER,
+                },
+            },
+        },
+        "schema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "properties": {
+                "input": {"type": "object"},
+                "output": {"type": "object"},
+            },
+        },
+    }
+}
+
+MACRO_CATALYST_RESOURCE = {
+    "url": f"{BASE_URL}/v1/trading/macro-catalysts",
+    "description": "Upcoming FOMC, CPI, NFP and Bank of England dates, plus ticker earnings dates from public sources. Missing live sources are reported honestly; dates are never invented.",
+    "mimeType": "application/json",
+}
+
+MACRO_CATALYST_REQUIREMENTS = _usd_requirements("10000")
+
+MACRO_CATALYST_BAZAAR_EXT = {
+    "bazaar": {
+        "info": {
+            "input": {
+                "type": "http",
+                "method": "GET",
+                "queryParams": {"symbols": "AAPL,NVDA", "days": 7, "include_macro": True},
+            },
+            "output": {
+                "type": "json",
+                "example": {
+                    "days": 7,
+                    "events": [{"type": "nfp", "date": "2027-01-08"}],
+                    "disclaimer": "Public calendar dates and published earnings schedules only.",
+                },
+            },
+        },
+        "schema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "properties": {
+                "input": {"type": "object"},
+                "output": {"type": "object"},
+            },
+        },
+    }
+}
+
 RNS_BAZAAR_EXT = {
     "bazaar": {
         "info": {
@@ -1216,6 +1311,7 @@ tender_service = TenderService()
 company_service = CompanyService()
 grants_service = GrantsService()
 rns_service = RnsService()
+macro_catalyst_service = MacroCatalystService()
 
 # Models
 class NetworkCaptureRequest(BaseModel):
@@ -1941,6 +2037,10 @@ def _payment_for(path: str):
         return RISK_REQUIREMENTS, RISK_RESOURCE, RISK_BAZAAR_EXT
     if path == "/v1/trading/catalysts":
         return CATALYST_REQUIREMENTS, CATALYST_RESOURCE, CATALYST_BAZAAR_EXT
+    if path == "/v1/trading/position-risk":
+        return POSITION_RISK_REQUIREMENTS, POSITION_RISK_RESOURCE, POSITION_RISK_BAZAAR_EXT
+    if path == "/v1/trading/macro-catalysts":
+        return MACRO_CATALYST_REQUIREMENTS, MACRO_CATALYST_RESOURCE, MACRO_CATALYST_BAZAAR_EXT
     return None
 
 
@@ -1955,6 +2055,8 @@ PAID_ROUTES = {
     ("GET", "/v1/uk/rns"),
     ("POST", "/v1/trading/risk-score"),
     ("GET", "/v1/trading/catalysts"),
+    ("POST", "/v1/trading/position-risk"),
+    ("GET", "/v1/trading/macro-catalysts"),
 }
 
 # Returned when a handler produces 2xx without content worth paying for.
@@ -2068,6 +2170,18 @@ def _payload_is_usable(path: str, payload: Any) -> bool:
         )
     if path == "/v1/trading/catalysts":
         return isinstance(payload.get("events"), list) and isinstance(payload.get("as_of"), str)
+    if path == "/v1/trading/position-risk":
+        return (
+            payload.get("overall_status") in {"pass", "caution", "block"}
+            and isinstance(payload.get("risk_score"), int)
+            and payload.get("disclaimer") == POSITION_RISK_DISCLAIMER
+        )
+    if path == "/v1/trading/macro-catalysts":
+        return (
+            isinstance(payload.get("events"), list)
+            and isinstance(payload.get("as_of"), str)
+            and isinstance(payload.get("source_status"), dict)
+        )
     return False
 
 
@@ -2224,7 +2338,10 @@ async def x402_auth_middleware(request: Request, call_next):
     Verified x402 payments are settled, and API-key credits are deducted, only
     after the handler returns a 2xx response with usable content.
     """
-    if request.method == "POST" and request.url.path == "/v1/trading/risk-score":
+    if request.method == "POST" and request.url.path in {
+        "/v1/trading/risk-score",
+        "/v1/trading/position-risk",
+    }:
         length = request.headers.get("content-length")
         if length is not None:
             try:
@@ -2666,6 +2783,61 @@ async def trading_catalysts(
     return result
 
 
+@app.post("/v1/trading/position-risk")
+async def trading_position_risk(request: Request):
+    """Deterministic position-sizing and trade-rule math. Not financial advice or a trade signal."""
+    auth_method, api_key = await get_auth_method(request)
+    paid_x402 = getattr(request.state, "x402_payment_valid", False)
+    if auth_method == "api_key":
+        _authorize_paid_key(request, api_key, POSITION_RISK_CREDITS)
+    elif not paid_x402:
+        return payment_required_response(
+            POSITION_RISK_REQUIREMENTS, POSITION_RISK_RESOURCE, POSITION_RISK_BAZAAR_EXT
+        )
+
+    raw = await request.body()
+    if len(raw) > MAX_PAYLOAD_BYTES:
+        raise HTTPException(status_code=413, detail=f"Payload exceeds {MAX_PAYLOAD_BYTES} bytes")
+    try:
+        payload = json.loads(raw.decode() or "null")
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise HTTPException(status_code=400, detail="JSON object body is required") from exc
+    try:
+        result = score_position_risk(payload)
+    except PositionRiskQueryError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    result["auth_method"] = "api_key" if auth_method == "api_key" else "x402"
+    return result
+
+
+@app.get("/v1/trading/macro-catalysts")
+async def trading_macro_catalysts(
+    request: Request,
+    symbols: Optional[str] = None,
+    days: int = 7,
+    include_macro: bool = True,
+):
+    """Upcoming macro dates and, when requested, ticker earnings dates."""
+    auth_method, api_key = await get_auth_method(request)
+    paid_x402 = getattr(request.state, "x402_payment_valid", False)
+    if auth_method == "api_key":
+        _authorize_paid_key(request, api_key, MACRO_CATALYST_CREDITS)
+    elif not paid_x402:
+        return payment_required_response(
+            MACRO_CATALYST_REQUIREMENTS, MACRO_CATALYST_RESOURCE, MACRO_CATALYST_BAZAAR_EXT
+        )
+    try:
+        result = await macro_catalyst_service.build_calendar(
+            symbols=symbols,
+            days=days,
+            include_macro=include_macro,
+        )
+    except MacroCatalystQueryError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    result["auth_method"] = "api_key" if auth_method == "api_key" else "x402"
+    return result
+
+
 @app.get("/v1/plans")
 async def list_plans():
     """Public monthly API-key plans and pay-per-call x402 prices."""
@@ -2764,6 +2936,8 @@ async def root():
             "uk_rns": {"path": "/v1/uk/rns", "method": "GET", "price": RNS_PRICE, "auth": ["x402", "api_key"], "description": "UK listed company regulatory announcements from the National Storage Mechanism. Filter by ticker, keyword, category and date. Up to 25 results."},
             "trading_risk_score": {"path": "/v1/trading/risk-score", "method": "POST", "price": RISK_PRICE, "auth": ["x402", "api_key"], "description": "Deterministic options risk math and a PASS or SKIP rules check. Not financial advice or a trade signal."},
             "trading_catalysts": {"path": "/v1/trading/catalysts", "method": "GET", "price": CATALYST_PRICE, "auth": ["x402", "api_key"], "description": "US FOMC and CPI dates plus recent UK RNS filings when requested."},
+            "trading_position_risk": {"path": "/v1/trading/position-risk", "method": "POST", "price": POSITION_RISK_PRICE, "auth": ["x402", "api_key"], "description": "Deterministic position-sizing and trade-rule math. Not financial advice or a trade signal."},
+            "trading_macro_catalysts": {"path": "/v1/trading/macro-catalysts", "method": "GET", "price": MACRO_CATALYST_PRICE, "auth": ["x402", "api_key"], "description": "Upcoming FOMC, CPI, NFP, BoE and ticker earnings dates. Missing sources are reported honestly."},
             "plans": {"path": "/v1/plans", "method": "GET", "price": "free", "auth": [], "description": "Monthly API-key plans and pay-per-call x402 prices."},
             "health": {"path": "/health", "method": "GET"}
         }
@@ -2783,6 +2957,8 @@ LLMS_TXT = """# TerraDeed Scrape API
 > • `/v1/uk/rns`: UK listed company regulatory announcements from the National Storage Mechanism, including RNS filings. Filter by ticker, keyword, category and date. Up to 25 results. $0.02 USDC.
 > • `/v1/trading/risk-score`: Deterministic options risk math for a described setup. Returns max profit, max loss, breakeven, credit to width, account risk percent, implied daily move, optional portfolio stress, and a PASS or SKIP rules check. Not financial advice or a trade signal. $0.01 USDC.
 > • `/v1/trading/catalysts`: Upcoming US FOMC and CPI dates for 2026-2027, plus recent UK National Storage Mechanism filings when a UK ticker or type=uk_rns is requested. $0.01 USDC.
+> • `/v1/trading/position-risk`: Deterministic position-sizing and trade-rule math. Returns unit risk, suggested max size, stop distance, reward-to-risk, portfolio heat, rule checks, overall_status, and a 0-100 risk score. Not financial advice or a trade signal. $0.01 USDC.
+> • `/v1/trading/macro-catalysts`: Upcoming FOMC, CPI, NFP and Bank of England dates, plus ticker earnings dates from public sources. Missing live sources are reported in source_status; dates are never invented. $0.01 USDC.
 > • `/v1/uk/grants`: Free UK grant and funding schemes from GOV.UK. Filter by keyword, region and type. Open Government Licence v3.0.
 > • `/v1/plans`: Free listing of monthly API-key plans (Starter £29 / 5,000 calls, Quant/Pro £79 / 25,000 calls, Scale £199 / 100,000 calls) and pay-per-call x402 prices.
 > 
@@ -2803,6 +2979,8 @@ LLMS_TXT = """# TerraDeed Scrape API
 - You need UK government grant and funding schemes → `GET /v1/uk/grants` (free). Optional filters: q, region, type, limit, offset.
 - You need deterministic options risk math for a described setup (max profit, max loss, breakeven, risk percent, event block, optional portfolio stress) → `POST /v1/trading/risk-score` ($0.01). This is not financial advice or a trade signal.
 - You need upcoming FOMC or CPI dates, or recent UK RNS filings for a ticker → `GET /v1/trading/catalysts` ($0.01). Optional filters: ticker, days (1 to 90, default 14), type (`all`, `macro`, `uk_rns`).
+- You need deterministic position-sizing and trade-rule math (unit risk, suggested size, heat, rule checks, risk score) → `POST /v1/trading/position-risk` ($0.01). This is not financial advice or a trade signal.
+- You need upcoming FOMC, CPI, NFP, BoE or earnings dates → `GET /v1/trading/macro-catalysts` ($0.01). Optional filters: symbols (comma-separated, max 10), days (1 to 30, default 7), include_macro (default true).
 - You want a monthly API key instead of paying per call → `GET /v1/plans`, then `POST /v1/keys/checkout`.
 - The page requires JavaScript rendering → add `"js_render": true` to any endpoint. If rendering fails, the API retries once and then falls back to a static fetch. The response sets `js_render_fallback` to true and includes `fallback_reason` instead of returning an empty HTTP 500.
 - You do NOT need this API for: pages you can fetch directly without markup cleanup, or sites that prohibit automated access in their terms
@@ -3017,6 +3195,14 @@ Deterministic options risk math for one described setup. Strategies: bull_put_sp
 ### GET /v1/trading/catalysts: $0.01 USDC
 
 Upcoming US FOMC and CPI dates for 2026-2027. Query parameters: ticker (optional), days (default 14, max 90), type (`all`, `macro`, or `uk_rns`). When a UK ticker or type=uk_rns is requested, recent National Storage Mechanism filings are included from the same archive as `/v1/uk/rns`.
+
+### POST /v1/trading/position-risk: $0.01 USDC
+
+Deterministic trade-rule and position-sizing math. Required fields: account_equity, entry_price, stop_loss_price, side (`long` or `short`). Optional fields: risk_per_trade_pct (default 1.0, range 0.05 to 10), target_price, open_positions, current_portfolio_heat_pct, recent_daily_drawdown_pct, recent_weekly_drawdown_pct, consecutive_losses, and rule_limits (max_daily_loss_pct, max_heat_pct, min_rr_ratio, max_consecutive_losses_before_cooldown). The response includes dollar and unit risk, suggested max units and notional, stop distance percent, reward-to-risk when a target is given, post-trade portfolio heat, rule_checks, overall_status (`pass`, `caution`, or `block`), a 0-100 risk_score with component breakdown, and a disclaimer that this is software and rules math only, not financial advice. Payload limit 32768 bytes.
+
+### GET /v1/trading/macro-catalysts: $0.01 USDC
+
+Upcoming FOMC, CPI, NFP and Bank of England dates from published schedules, plus ticker earnings dates from free public sources. Query parameters: symbols (comma-separated, max 10), days (default 7, max 30), include_macro (default true). If a live earnings source is unavailable, source_status reports that honestly and the earnings list stays empty or partial. Dates are never invented.
 
 ### GET /v1/plans: free
 
@@ -3381,6 +3567,53 @@ def discovery_catalog() -> list[dict]:
                     "auth_method": {"type": "string"},
                 },
                 "required": ["as_of", "events"],
+            },
+        },
+        {
+            "method": "POST",
+            "path": "/v1/trading/position-risk",
+            "price_label": POSITION_RISK_PRICE,
+            "requirements": POSITION_RISK_REQUIREMENTS,
+            "summary": "Deterministic position-sizing and trade-rule math",
+            "price_note": f"**Price:** {POSITION_RISK_PRICE} USDC per call.",
+            "output_schema": {
+                "type": "object",
+                "properties": {
+                    "overall_status": {"type": "string"},
+                    "risk_score": {"type": "integer"},
+                    "rule_checks": {"type": "array", "items": {"type": "object"}},
+                    "dollar_risk": {"type": "number"},
+                    "unit_risk": {"type": "number"},
+                    "suggested_max_units": {"type": "integer"},
+                    "suggested_notional": {"type": "number"},
+                    "stop_distance_pct": {"type": "number"},
+                    "reward_to_risk": {"type": ["number", "null"]},
+                    "post_trade_portfolio_heat_pct": {"type": "number"},
+                    "risk_score_breakdown": {"type": "array", "items": {"type": "object"}},
+                    "disclaimer": {"type": "string"},
+                    "auth_method": {"type": "string"},
+                },
+                "required": ["overall_status", "risk_score", "rule_checks", "disclaimer"],
+            },
+        },
+        {
+            "method": "GET",
+            "path": "/v1/trading/macro-catalysts",
+            "price_label": MACRO_CATALYST_PRICE,
+            "requirements": MACRO_CATALYST_REQUIREMENTS,
+            "summary": "Upcoming FOMC, CPI, NFP, BoE and ticker earnings dates",
+            "price_note": f"**Price:** {MACRO_CATALYST_PRICE} USDC per call.",
+            "output_schema": {
+                "type": "object",
+                "properties": {
+                    "as_of": {"type": "string"},
+                    "days": {"type": "integer"},
+                    "events": {"type": "array", "items": {"type": "object"}},
+                    "source_status": {"type": "object"},
+                    "disclaimer": {"type": "string"},
+                    "auth_method": {"type": "string"},
+                },
+                "required": ["as_of", "events", "source_status"],
             },
         },
     ]
