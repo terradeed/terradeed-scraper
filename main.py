@@ -23,7 +23,7 @@ import trafilatura
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, Response
 from fastapi.openapi.utils import get_openapi
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, field_validator
 
 # x402 imports
 from x402.server import x402ResourceServer
@@ -36,6 +36,11 @@ from x402.extensions.bazaar import (
 )
 
 from enrichment import enrich_property
+from network_capture import (
+    NetworkCollector,
+    NetworkPatternError,
+    validate_network_patterns,
+)
 from uk_tenders import TenderQueryError, TenderService, TenderUpstreamError
 from uk_grants import GrantsQueryError, GrantsService, GrantsUpstreamError
 from uk_rns import RnsQueryError, RnsService, RnsUpstreamError
@@ -385,7 +390,7 @@ def api_description() -> str:
     """Public description. Prices come from the constants used by the paid routes."""
     return (
         "Pay-per-call web data for AI agents, settled in USDC on Base mainnet. "
-        f"POST /scrape returns clean markdown ({SCRAPE_PRICE}). "
+        f"POST /scrape and POST /v1/scrape return clean markdown ({SCRAPE_PRICE}). "
         f"POST /extract returns named JSON fields ({EXTRACT_PRICE}). "
         f"POST /extract/property returns UK commercial property data ({PROPERTY_PRICE}). "
         f"GET /v1/uk/tenders returns UK public tender notices from Find a Tender and "
@@ -410,7 +415,7 @@ def api_guidance() -> str:
         "Send the request with no payment first. Read the PAYMENT-REQUIRED header "
         "on the HTTP 402 response, sign an x402 v2 USDC transfer on Base (eip155:8453), "
         "and retry with the PAYMENT-SIGNATURE header. "
-        f"POST /scrape ({SCRAPE_PRICE}) takes url and optional js_render and returns markdown. "
+        f"POST /scrape and POST /v1/scrape ({SCRAPE_PRICE}) take url, optional js_render, and optional network.urls glob patterns and return markdown. "
         f"POST /extract ({EXTRACT_PRICE}) takes url and fields and returns JSON. "
         f"POST /extract/property ({PROPERTY_PRICE}) takes a UK listing url. "
         f"GET /v1/uk/tenders ({TENDER_PRICE}) takes q, region, updated_from, stage, "
@@ -445,6 +450,12 @@ app = FastAPI(
 SCRAPE_RESOURCE = {
     "url": f"{BASE_URL}/scrape",
     "description": "Clean, LLM-ready markdown from any URL. JavaScript rendering included. Feed web content directly into agent context without parsing HTML.",
+    "mimeType": "application/json",
+}
+
+SCRAPE_V1_RESOURCE = {
+    "url": f"{BASE_URL}/v1/scrape",
+    "description": "Clean, LLM-ready markdown from any URL. Optional network capture returns matching background JSON without LLM extraction.",
     "mimeType": "application/json",
 }
 
@@ -537,6 +548,18 @@ SCRAPE_BAZAAR_EXT = {
                             "properties": {
                                 "url": {"type": "string", "format": "uri"},
                                 "js_render": {"type": "boolean", "default": False},
+                                "network": {
+                                    "type": "object",
+                                    "properties": {
+                                        "urls": {
+                                            "type": "array",
+                                            "items": {"type": "string"},
+                                            "minItems": 1,
+                                            "maxItems": 10,
+                                        }
+                                    },
+                                    "required": ["urls"],
+                                },
                             },
                             "required": ["url"],
                         },
@@ -1195,9 +1218,27 @@ grants_service = GrantsService()
 rns_service = RnsService()
 
 # Models
+class NetworkCaptureRequest(BaseModel):
+    urls: list[str] = Field(
+        ...,
+        min_length=1,
+        max_length=10,
+        description="Full-URL glob patterns for background responses to capture. 1 to 10 public http or https patterns.",
+    )
+
+    @field_validator("urls")
+    @classmethod
+    def _validate_urls(cls, urls: list[str]) -> list[str]:
+        try:
+            return validate_network_patterns(urls)
+        except NetworkPatternError as exc:
+            raise ValueError(str(exc)) from exc
+
+
 class ScrapeRequest(BaseModel):
     url: str
     js_render: bool = False
+    network: Optional[NetworkCaptureRequest] = None
 
 class ExtractRequest(BaseModel):
     url: str
@@ -1252,6 +1293,12 @@ def _short_error(exc: BaseException) -> str:
 
 async def _render_page(url: str) -> str:
     """One Playwright attempt. Caller applies the timeout and retry policy."""
+    html, _capture = await _render_page_with_network(url, None)
+    return html
+
+
+async def _render_page_with_network(url: str, network_patterns: Optional[list[str]]):
+    """One Playwright attempt, optionally capturing matching responses."""
     from playwright.async_api import async_playwright
     from playwright_stealth import Stealth
 
@@ -1260,6 +1307,7 @@ async def _render_page(url: str) -> str:
     navigation_timeout_ms = max(1000, timeout_ms - 5000)
     playwright = await async_playwright().start()
     browser = None
+    collector = NetworkCollector(network_patterns) if network_patterns else None
     try:
         browser = await playwright.chromium.launch(
             headless=True,
@@ -1277,6 +1325,9 @@ async def _render_page(url: str) -> str:
         # Apply stealth to the context so init scripts run before site JS.
         await stealth.apply_stealth_async(context)
         page = await context.new_page()
+        if collector is not None:
+            # Listen before goto so the first document and XHR responses are kept.
+            page.on("response", collector.on_response)
         # domcontentloaded returns even when third parties keep the network busy.
         # networkidle is best-effort only. Waiting on it outright was timing out,
         # and the unhandled TimeoutError became an empty HTTP 500.
@@ -1285,7 +1336,9 @@ async def _render_page(url: str) -> str:
             await page.wait_for_load_state("networkidle", timeout=RENDER_IDLE_TIMEOUT_MS)
         except Exception:
             logging.info("networkidle not reached for %s; continuing with current DOM", url)
-        return await page.content()
+        html = await page.content()
+        capture = await collector.finish() if collector is not None else None
+        return html, capture
     finally:
         if browser is not None:
             try:
@@ -1318,6 +1371,30 @@ async def _fetch_with_playwright(url: str) -> str:
             )
     raise RenderError(
         f"Playwright render failed after {RENDER_ATTEMPTS} attempts: {_short_error(last_error)}"
+    ) from last_error
+
+
+async def _fetch_with_playwright_network(url: str, network_patterns: list[str]):
+    """Render url and capture matching responses, retrying once."""
+    last_error: Exception | None = None
+    for attempt in range(1, RENDER_ATTEMPTS + 1):
+        try:
+            return await asyncio.wait_for(
+                _render_page_with_network(url, network_patterns),
+                timeout=RENDER_ATTEMPT_TIMEOUT_SECONDS,
+            )
+        except Exception as exc:
+            last_error = exc
+            logging.warning(
+                "Playwright network capture failed for %s (attempt %s/%s): %s",
+                url,
+                attempt,
+                RENDER_ATTEMPTS,
+                _short_error(exc),
+            )
+    reason = _short_error(last_error) if last_error is not None else "unknown error"
+    raise RenderError(
+        f"Playwright render failed after {RENDER_ATTEMPTS} attempts: {reason}"
     ) from last_error
 
 def _extract_content(html: str) -> tuple[str, str]:
@@ -1427,13 +1504,25 @@ def _with_render_meta(result: dict, scraped: dict) -> dict:
         result["fallback_reason"] = scraped["fallback_reason"]
     return result
 
-async def _scrape(url: str, js_render: bool = False):
+def _empty_network_capture() -> dict:
+    return {"responses": [], "truncated": False}
+
+
+async def _scrape(url: str, js_render: bool = False, network: Optional[list[str]] = None):
     js_rendered = False
     js_render_fallback = False
     fallback_reason = None
+    capture = None
+    # Network capture needs a live Playwright render. There is no scrape cache
+    # to bypass; a network request always renders instead of using a static fetch.
+    if network:
+        js_render = True
     if js_render:
         try:
-            html = await _fetch_with_playwright(url)
+            if network:
+                html, capture = await _fetch_with_playwright_network(url, network)
+            else:
+                html = await _fetch_with_playwright(url)
             js_rendered = True
         except Exception as exc:
             # A renderer crash must not escape the request. BaseHTTPMiddleware
@@ -1456,6 +1545,8 @@ async def _scrape(url: str, js_render: bool = False):
                     )
                 raise HTTPException(status_code=static_exc.status_code, detail=detail) from exc
             js_render_fallback = True
+            if network:
+                capture = _empty_network_capture()
     else:
         html, _ = _fetch_static(url)
 
@@ -1492,6 +1583,8 @@ async def _scrape(url: str, js_render: bool = False):
     }
     if fallback_reason:
         result["fallback_reason"] = fallback_reason
+    if network is not None:
+        result["network"] = capture if capture is not None else _empty_network_capture()
     return result
 
 # Sonnet 5.5 thinks before it answers when the request omits `thinking`.
@@ -1830,6 +1923,8 @@ def _payment_for(path: str):
     """x402 price, resource, and bazaar metadata for a paid path."""
     if path == "/scrape":
         return SCRAPE_REQUIREMENTS, SCRAPE_RESOURCE, SCRAPE_BAZAAR_EXT
+    if path == "/v1/scrape":
+        return SCRAPE_REQUIREMENTS, SCRAPE_V1_RESOURCE, SCRAPE_BAZAAR_EXT
     if path == "/extract/property":
         return PROPERTY_REQUIREMENTS, PROPERTY_RESOURCE, PROPERTY_BAZAAR_EXT
     if path == "/extract":
@@ -1851,6 +1946,7 @@ def _payment_for(path: str):
 
 PAID_ROUTES = {
     ("POST", "/scrape"),
+    ("POST", "/v1/scrape"),
     ("POST", "/extract"),
     ("POST", "/extract/property"),
     ("GET", "/v1/uk/tenders"),
@@ -1927,7 +2023,7 @@ def _payload_is_usable(path: str, payload: Any) -> bool:
     """
     if not isinstance(payload, dict):
         return False
-    if path == "/scrape":
+    if path in {"/scrape", "/v1/scrape"}:
         content = payload.get("content")
         return (
             payload.get("status") == "success"
@@ -2208,27 +2304,42 @@ async def x402_auth_middleware(request: Request, call_next):
         return await _commit_payment(request, response)
     return response
 
-# Endpoints
-@app.post("/scrape")
-async def scrape(body: ScrapeRequest, request: Request):
-    # Check for API key auth
+def _scrape_network_patterns(body: ScrapeRequest) -> Optional[list[str]]:
+    if body.network is None:
+        return None
+    return list(body.network.urls)
+
+
+async def _handle_scrape(body: ScrapeRequest, request: Request, resource: dict):
+    patterns = _scrape_network_patterns(body)
     auth_method, api_key = await get_auth_method(request)
-    
+
     if auth_method == "api_key":
         _authorize_paid_key(request, api_key, SCRAPE_CREDITS)
-        result = _hide_page_context(await _scrape(body.url, body.js_render))
+        result = _hide_page_context(await _scrape(body.url, body.js_render, network=patterns))
         result["auth_method"] = "api_key"
         return result
 
     # x402 payment was verified in middleware. Settlement happens after this
     # returns, and only when the response is a usable success.
     if getattr(request.state, "x402_payment_valid", False):
-        result = _hide_page_context(await _scrape(body.url, body.js_render))
+        result = _hide_page_context(await _scrape(body.url, body.js_render, network=patterns))
         result["auth_method"] = "x402"
         return result
 
-    # No valid auth
-    return payment_required_response(SCRAPE_REQUIREMENTS, SCRAPE_RESOURCE, SCRAPE_BAZAAR_EXT)
+    return payment_required_response(SCRAPE_REQUIREMENTS, resource, SCRAPE_BAZAAR_EXT)
+
+
+# Endpoints
+@app.post("/scrape")
+async def scrape(body: ScrapeRequest, request: Request):
+    return await _handle_scrape(body, request, SCRAPE_RESOURCE)
+
+
+@app.post("/v1/scrape")
+async def scrape_v1(body: ScrapeRequest, request: Request):
+    """Same scrape contract as POST /scrape, including optional network capture."""
+    return await _handle_scrape(body, request, SCRAPE_V1_RESOURCE)
 
 @app.post("/extract/property")
 async def extract_property(body: PropertyExtractRequest, request: Request):
@@ -2643,6 +2754,7 @@ async def root():
         "documentation": "https://www.terradeed.co.uk/api",
         "endpoints": {
             "scrape": {"path": "/scrape", "method": "POST", "price": SCRAPE_PRICE, "auth": ["x402", "api_key"]},
+            "scrape_v1": {"path": "/v1/scrape", "method": "POST", "price": SCRAPE_PRICE, "auth": ["x402", "api_key"], "description": "Same scrape contract as POST /scrape. Optional network.urls captures matching background JSON responses."},
             "extract": {"path": "/extract", "method": "POST", "price": EXTRACT_PRICE, "auth": ["x402", "api_key"]},
             "extract_property": {"path": "/extract/property", "method": "POST", "price": PROPERTY_PRICE, "auth": ["x402", "api_key"], "description": "UK commercial property intelligence. Attempts enrichment from government open data where available."},
             "uk_tenders": {"path": "/v1/uk/tenders", "method": "GET", "price": TENDER_PRICE, "auth": ["x402", "api_key"], "description": "UK public tender notices from Find a Tender and Contracts Finder. OGL v3.0. Up to 25 results."},
@@ -2662,7 +2774,7 @@ LLMS_TXT = """# TerraDeed Scrape API
 
 > x402-powered web data and UK public data for AI agents. Pay per call, no account:
 > 
-> • `/scrape` — Clean, LLM-ready markdown from any URL. JavaScript rendering included. Feed web content directly into agent context without parsing HTML. $0.01 USDC.
+> • `/scrape` and `/v1/scrape`: Clean, LLM-ready markdown from any URL. JavaScript rendering included. Optional network.urls captures matching background JSON or text responses. Feed web content directly into agent context without parsing HTML. $0.01 USDC.
 > • `/extract` — Structured JSON from any webpage. Name the fields you want — company data, job listings, product specs, contact details, financial figures — and get them back. No scraper configuration needed. $0.05 USDC.
 > • `/extract/property` — UK commercial property and land intelligence from any listing URL. Structured data: address, price, site area, use class, tenure, frontage, coordinates. Attempts enrichment from Environment Agency flood risk, Historic England listed buildings, and DLUHC EPC data where available. $0.10 USDC.
 > • `/v1/uk/tenders` — UK public tender notices from the Find a Tender and Contracts Finder OCDS APIs. Keyword, region, stage, and updated-from filters. Up to 25 results. Open Government Licence v3.0. Contact names, emails, and phone numbers are omitted. $0.02 USDC.
@@ -2678,11 +2790,12 @@ LLMS_TXT = """# TerraDeed Scrape API
 
 ## What this API does
 
-- **Scrape** (`POST /scrape`, $0.01 USDC) — Clean, LLM-ready markdown from any URL. JavaScript rendering included. Feed web content directly into agent context without parsing HTML.
+- **Scrape** (`POST /scrape` or `POST /v1/scrape`, $0.01 USDC): Clean, LLM-ready markdown from any URL. JavaScript rendering included. Optional `network.urls` captures matching background JSON without LLM extraction.
 - **Extract** (`POST /extract`, $0.05 USDC) — Structured JSON from any webpage. Name the fields you want — company data, job listings, product specs, contact details, financial figures — and get them back. No scraper configuration needed.
 - **Extract Property** (`POST /extract/property`, $0.10 USDC) — UK commercial property and land intelligence from any listing URL. Attempts enrichment from Environment Agency flood risk, Historic England listed buildings, and DLUHC EPC data where available. Site acquisition teams use this for initial screening.
 
-- You need the readable content of a web page as markdown for summarisation, RAG ingestion, or analysis → `POST /scrape` ($0.01)
+- You need the readable content of a web page as markdown for summarisation, RAG ingestion, or analysis → `POST /scrape` or `POST /v1/scrape` ($0.01)
+- You need raw background JSON that a JS-heavy page loads, without LLM extraction → `POST /v1/scrape` with `network.urls` glob patterns ($0.01)
 - You need specific named fields from a page as machine-usable JSON (prices, titles, contact details, specs, team structures) → `POST /extract` ($0.05)
 - You need structured UK commercial property intelligence with government data enrichment (flood risk, listed buildings, EPC) from any listing → `POST /extract/property` ($0.10)
 - You need to check a UK company (KYB, supplier or customer checks, lead enrichment, credit control): status, overdue accounts or confirmation statement, SIC codes, recent filings → `GET /v1/uk/company?number=...` ($0.01). Find the number first with `GET /v1/uk/company/search?q=...` ($0.01)
@@ -2696,13 +2809,17 @@ LLMS_TXT = """# TerraDeed Scrape API
 
 ## Endpoints
 
-### POST /scrape
+### POST /scrape and POST /v1/scrape
 
-Clean, LLM-ready markdown from any URL. JavaScript rendering included.
+Clean, LLM-ready markdown from any URL. JavaScript rendering included. Optional `network.urls` (1 to 10 full-URL glob patterns) captures matching background fetch and XHR responses. Network capture always renders live, stays at the scrape price, and never returns request headers, cookies, or credentials.
 
 Request body (JSON):
 
     {"url": "https://example-jobsite.com/listing/senior-frontend-engineer-fintech", "js_render": true}
+
+Network capture example:
+
+    {"url": "https://example.com/products", "network": {"urls": ["https://api.example.com/v1/products*"]}}
 
 **Returns:**
 ```json
@@ -3073,6 +3190,29 @@ def discovery_catalog() -> list[dict]:
                     "title": {"type": ["string", "null"]},
                     "js_rendered": {"type": "boolean"},
                     "auth_method": {"type": "string"},
+                    "network": {"type": "object"},
+                },
+                "required": ["content", "url", "status"],
+            },
+        },
+        {
+            "method": "POST",
+            "path": "/v1/scrape",
+            "price_label": SCRAPE_PRICE,
+            "requirements": SCRAPE_REQUIREMENTS,
+            "summary": "Clean markdown from a public URL, with optional network capture",
+            "price_note": f"**Price:** {SCRAPE_PRICE} USDC per call.",
+            "output_schema": {
+                "type": "object",
+                "properties": {
+                    "content": {"type": "string"},
+                    "url": {"type": "string"},
+                    "status": {"type": "string"},
+                    "word_count": {"type": "integer"},
+                    "title": {"type": ["string", "null"]},
+                    "js_rendered": {"type": "boolean"},
+                    "auth_method": {"type": "string"},
+                    "network": {"type": "object"},
                 },
                 "required": ["content", "url", "status"],
             },

@@ -11,6 +11,7 @@ Pay-per-use web scraping, UK public data, and deterministic trading utilities fo
 | Endpoint | Price | Output |
 |----------|-------|--------|
 | `POST /scrape` | $0.01 USDC | Clean LLM-ready markdown from any URL |
+| `POST /v1/scrape` | $0.01 USDC | Same scrape contract, plus optional background network capture |
 | `POST /extract` | $0.05 USDC | Schema-driven structured JSON: pass fields, receive typed values |
 | `GET /v1/uk/tenders` | $0.02 USDC | UK public tender notices (Find a Tender + Contracts Finder), up to 25 results |
 | `GET /v1/uk/company` | $0.01 USDC | UK company profile from Companies House: status, overdue flags, SIC codes, recent filings |
@@ -21,7 +22,7 @@ Pay-per-use web scraping, UK public data, and deterministic trading utilities fo
 | `GET /v1/trading/catalysts` | $0.01 USDC | Upcoming US FOMC and CPI dates, plus recent UK RNS filings when requested |
 | `GET /v1/plans` | free | Monthly API-key plans and pay-per-call x402 prices |
 
-`/scrape` and `/extract` support static scraping and JS rendering via Playwright for SPAs and dynamic sites.
+`/scrape`, `/v1/scrape`, and `/extract` support static scraping and JS rendering via Playwright for SPAs and dynamic sites. `/v1/scrape` accepts the same body as `/scrape`. Optional `network.urls` captures matching background JSON or text responses from the rendered page.
 
 ### GET /v1/uk/tenders
 
@@ -214,6 +215,42 @@ Example response:
 |-------|------|----------|-------------|
 | `url` | string | ✓ | URL to scrape |
 | `js_render` | boolean | | Use Playwright for JS-rendered sites. Default: `false` |
+| `network` | object | | Optional capture of matching background responses. See `POST /v1/scrape`. |
+
+### POST /v1/scrape
+
+$0.01 USDC per call, same price as `/scrape`. Accepts `url`, optional `js_render`, and optional `network`.
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| `url` | string | ✓ | URL to scrape |
+| `js_render` | boolean | | Use Playwright for JS-rendered sites. Default: `false`. Network capture always renders with Playwright. |
+| `network.urls` | string[] | | 1 to 10 full-URL glob patterns, for example `https://api.example.com/v1/products*`. Patterns must be public `http` or `https` URLs. Private, loopback, and internal hosts are rejected. Host matching is case-insensitive. `*` matches any character sequence, including slashes and query strings. |
+
+When `network` is present, the response includes `network.responses` and `network.truncated`. Each captured entry has `url`, `method`, `status`, `contentType`, and either parsed `json` or text `body`. Binary bodies are omitted. Caps: 20 matched responses, 2 MiB per body, 8 MiB total. Request headers, cookies, and credentials are never returned. Network capture always runs live.
+
+Example request:
+
+```json
+{
+  "url": "https://example.com/products",
+  "network": {
+    "urls": ["https://api.example.com/v1/products*"]
+  }
+}
+```
+
+Example captured entry:
+
+```json
+{
+  "url": "https://api.example.com/v1/products?page=1",
+  "method": "GET",
+  "status": 200,
+  "contentType": "application/json",
+  "json": {"items": [{"id": 1, "name": "Widget"}]}
+}
+```
 
 ### POST /extract
 

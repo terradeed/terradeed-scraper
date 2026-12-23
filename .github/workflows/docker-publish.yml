@@ -24,6 +24,9 @@ jobs:
         run: |
           pip install -c constraints.txt -r requirements.txt -r requirements-dev.txt
 
+      - name: Install Playwright Chromium
+        run: playwright install --with-deps chromium
+
       - name: Run tests
         env:
           ADMIN_SECRET: test-admin-secret-must-be-32-characters-long

@@ -270,7 +270,7 @@ async def test_malformed_model_json_stays_502(monkeypatch, quiet_enrichment, kin
 
 
 def _install_route(monkeypatch, content):
-    async def scrape_ok(url, js_render=False):
+    async def scrape_ok(url, js_render=False, network=None):
         return {
             "content": PAGE,
             "url": url,
